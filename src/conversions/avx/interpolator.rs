@@ -27,13 +27,20 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "avx_luts")]
-use crate::conversions::interpolator::{BarycentricWeight, load_bary_weights};
+use crate::conversions::interpolator::{
+    PackedWeightF32, k_inner_stride, load_packed_weights, scale_offsets, tetra_offsets,
+};
+#[cfg(feature = "options")]
+use crate::conversions::interpolator::{
+    clamped_offsets, prism_select, pyramid_select, tetra_sort_f32,
+};
 use crate::math::{FusedMultiplyAdd, FusedMultiplyNegAdd};
 use num_traits::AsPrimitive;
 use std::arch::x86_64::*;
 use std::ops::{Add, Mul, Sub};
 
 #[repr(align(16), C)]
+#[derive(Copy, Clone, Default)]
 pub(crate) struct SseAlignedF32(pub(crate) [f32; 4]);
 
 #[cfg(feature = "options")]
@@ -58,15 +65,18 @@ pub(crate) struct PyramidAvxFmaDouble<const GRID_SIZE: usize> {}
 #[cfg(feature = "options")]
 pub(crate) struct TetrahedralAvxFmaDouble<const GRID_SIZE: usize> {}
 
+/// Interpolates both K planes of a 4D LUT at once.
+///
+/// `table` is LUT in the K-inner layout, see [crate::conversions::interpolator::collect_k_inner],
+/// starting at the K node; returns results at `k` and `k + 1`.
 pub(crate) trait AvxMdInterpolationDouble<const BINS: usize, U: AsPrimitive<usize>> {
     fn inter3_sse(
         &self,
-        table0: &[SseAlignedF32],
-        table1: &[SseAlignedF32],
+        table: &[SseAlignedF32],
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
+        lut: &[PackedWeightF32; BINS],
     ) -> (AvxVectorSse, AvxVectorSse);
 }
 
@@ -77,12 +87,21 @@ pub(crate) trait AvxMdInterpolation<const BINS: usize, U: AsPrimitive<usize>> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
+        lut: &[PackedWeightF32; BINS],
     ) -> AvxVectorSse;
 }
 
 trait Fetcher<T> {
+    #[allow(dead_code)]
     fn fetch(&self, x: i32, y: i32, z: i32) -> T;
+    /// Fetches by a flat offset that was already composed from in-range grid positions.
+    #[allow(dead_code)]
+    fn fetch_at(&self, offset: u32) -> T;
+    /// Number of LUT entries a grid node takes, `fetch_at` takes offsets in entries.
+    #[inline(always)]
+    fn stride(&self) -> u32 {
+        1
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -98,6 +117,7 @@ pub(crate) struct AvxVector {
 }
 
 impl AvxVector {
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn from_sse(lo: AvxVectorSse, hi: AvxVectorSse) -> AvxVector {
         unsafe {
@@ -240,29 +260,34 @@ struct TetrahedralAvxSseFetchVector<'a, const GRID_SIZE: usize> {
     cube: &'a [SseAlignedF32],
 }
 
+/// Reads a node of the K-inner 4D LUT with both of its K planes,
+/// see [crate::conversions::interpolator::collect_k_inner].
 struct TetrahedralAvxFetchVector<'a, const GRID_SIZE: usize> {
-    cube0: &'a [SseAlignedF32],
-    cube1: &'a [SseAlignedF32],
+    cube: &'a [SseAlignedF32],
 }
 
-/// LUT size here is always fixed size (GRID_SIZE^3) and its use
-/// is hardened at [crate::conversions::avx::assert_barycentric_lut_size_precondition].
+/// LUT size here is always fixed and its use is hardened at
+/// [crate::conversions::interpolator::assert_k_inner_lut].
 impl<const GRID_SIZE: usize> Fetcher<AvxVector> for TetrahedralAvxFetchVector<'_, GRID_SIZE> {
     #[inline(always)]
     fn fetch(&self, x: i32, y: i32, z: i32) -> AvxVector {
-        let offset = (x as u32 * (GRID_SIZE as u32 * GRID_SIZE as u32)
+        let offset = x as u32 * (GRID_SIZE as u32 * GRID_SIZE as u32)
             + y as u32 * GRID_SIZE as u32
-            + z as u32) as usize;
-        let jx0 = unsafe { self.cube0.get_unchecked(offset..) };
-        let jx1 = unsafe { self.cube1.get_unchecked(offset..) };
+            + z as u32;
+        self.fetch_at(offset * self.stride())
+    }
+
+    /// Both K planes of a node are adjacent, `[at k | at k + 1]`.
+    #[inline(always)]
+    fn fetch_at(&self, offset: u32) -> AvxVector {
         AvxVector {
-            v: unsafe {
-                _mm256_insertf128_ps::<1>(
-                    _mm256_castps128_ps256(_mm_load_ps(jx0.as_ptr() as *const f32)),
-                    _mm_load_ps(jx1.as_ptr() as *const f32),
-                )
-            },
+            v: unsafe { _mm256_loadu_ps(self.cube.as_ptr().add(offset as usize).cast()) },
         }
+    }
+
+    #[inline(always)]
+    fn stride(&self) -> u32 {
+        k_inner_stride::<GRID_SIZE>() as u32
     }
 }
 
@@ -272,6 +297,12 @@ impl<const GRID_SIZE: usize> Fetcher<AvxVectorSse> for TetrahedralAvxSseFetchVec
         let offset = (x as u32 * (GRID_SIZE as u32 * GRID_SIZE as u32)
             + y as u32 * GRID_SIZE as u32
             + z as u32) as usize;
+        self.fetch_at(offset as u32)
+    }
+
+    #[inline(always)]
+    fn fetch_at(&self, offset: u32) -> AvxVectorSse {
+        let offset = offset as usize;
         let jx = unsafe { self.cube.get_unchecked(offset..) };
         AvxVectorSse {
             v: unsafe { _mm_load_ps(jx.as_ptr() as *const f32) },
@@ -287,52 +318,24 @@ impl<const GRID_SIZE: usize> TetrahedralAvxFma<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
+        lut: &[PackedWeightF32; BINS],
         r: impl Fetcher<AvxVectorSse>,
     ) -> AvxVectorSse {
-        let (x, y, z, x_n, y_n, z_n, rx, ry, rz) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, rx, ry, rz) = load_packed_weights(lut, in_r, in_g, in_b);
 
-        let c0 = r.fetch(x, y, z);
+        let (base, ox, oy, oz) = scale_offsets(r.stride(), tetra_offsets::<GRID_SIZE>(x, y, z));
+        let (w_max, w_mid, w_min, o_max, o_min) = tetra_sort_f32(rx, ry, rz, ox, oy, oz);
 
-        let c2;
-        let c1;
-        let c3;
-        if rx >= ry {
-            if ry >= rz {
-                //rx >= ry && ry >= rz
-                c1 = r.fetch(x_n, y, z) - c0;
-                c2 = r.fetch(x_n, y_n, z) - r.fetch(x_n, y, z);
-                c3 = r.fetch(x_n, y_n, z_n) - r.fetch(x_n, y_n, z);
-            } else if rx >= rz {
-                //rx >= rz && rz >= ry
-                c1 = r.fetch(x_n, y, z) - c0;
-                c2 = r.fetch(x_n, y_n, z_n) - r.fetch(x_n, y, z_n);
-                c3 = r.fetch(x_n, y, z_n) - r.fetch(x_n, y, z);
-            } else {
-                //rz > rx && rx >= ry
-                c1 = r.fetch(x_n, y, z_n) - r.fetch(x, y, z_n);
-                c2 = r.fetch(x_n, y_n, z_n) - r.fetch(x_n, y, z_n);
-                c3 = r.fetch(x, y, z_n) - c0;
-            }
-        } else if rx >= rz {
-            //ry > rx && rx >= rz
-            c1 = r.fetch(x_n, y_n, z) - r.fetch(x, y_n, z);
-            c2 = r.fetch(x, y_n, z) - c0;
-            c3 = r.fetch(x_n, y_n, z_n) - r.fetch(x_n, y_n, z);
-        } else if ry >= rz {
-            //ry >= rz && rz > rx
-            c1 = r.fetch(x_n, y_n, z_n) - r.fetch(x, y_n, z_n);
-            c2 = r.fetch(x, y_n, z) - c0;
-            c3 = r.fetch(x, y_n, z_n) - r.fetch(x, y_n, z);
-        } else {
-            //rz > ry && ry > rx
-            c1 = r.fetch(x_n, y_n, z_n) - r.fetch(x, y_n, z_n);
-            c2 = r.fetch(x, y_n, z_n) - r.fetch(x, y, z_n);
-            c3 = r.fetch(x, y, z_n) - c0;
-        }
-        let s0 = c0.mla(c1, AvxVectorSse::from(rx));
-        let s1 = s0.mla(c2, AvxVectorSse::from(ry));
-        s1.mla(c3, AvxVectorSse::from(rz))
+        // Walk the tetrahedron along axes ordered by descending weight;
+        // the four vertices are picked with selects instead of branching.
+        let c0 = r.fetch_at(base);
+        let ca = r.fetch_at(base + o_max);
+        let cb = r.fetch_at(base + (ox + oy + oz) - o_min);
+        let c7 = r.fetch_at(base + (ox + oy + oz));
+
+        let s0 = c0.mla(ca - c0, AvxVectorSse::from(w_max));
+        let s1 = s0.mla(cb - ca, AvxVectorSse::from(w_mid));
+        s1.mla(c7 - cb, AvxVectorSse::from(w_min))
     }
 }
 
@@ -348,7 +351,7 @@ macro_rules! define_interp_avx {
                 in_r: U,
                 in_g: U,
                 in_b: U,
-                lut: &[BarycentricWeight<f32>; BINS],
+                lut: &[PackedWeightF32; BINS],
             ) -> AvxVectorSse {
                 unsafe {
                     self.interpolate(
@@ -373,12 +376,11 @@ macro_rules! define_interp_avx_d {
             #[inline(always)]
             fn inter3_sse(
                 &self,
-                table0: &[SseAlignedF32],
-                table1: &[SseAlignedF32],
+                table: &[SseAlignedF32],
                 in_r: U,
                 in_g: U,
                 in_b: U,
-                lut: &[BarycentricWeight<f32>; BINS],
+                lut: &[PackedWeightF32; BINS],
             ) -> (AvxVectorSse, AvxVectorSse) {
                 unsafe {
                     self.interpolate(
@@ -386,8 +388,7 @@ macro_rules! define_interp_avx_d {
                         in_g,
                         in_b,
                         lut,
-                        TetrahedralAvxSseFetchVector::<GRID_SIZE> { cube: table0 },
-                        TetrahedralAvxSseFetchVector::<GRID_SIZE> { cube: table1 },
+                        TetrahedralAvxFetchVector::<GRID_SIZE> { cube: table },
                     )
                 }
             }
@@ -414,12 +415,11 @@ impl<const GRID_SIZE: usize, const BINS: usize, U: AsPrimitive<usize>>
     #[inline(always)]
     fn inter3_sse(
         &self,
-        table0: &[SseAlignedF32],
-        table1: &[SseAlignedF32],
+        table: &[SseAlignedF32],
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
+        lut: &[PackedWeightF32; BINS],
     ) -> (AvxVectorSse, AvxVectorSse) {
         unsafe {
             self.interpolate(
@@ -427,10 +427,7 @@ impl<const GRID_SIZE: usize, const BINS: usize, U: AsPrimitive<usize>>
                 in_g,
                 in_b,
                 lut,
-                TetrahedralAvxFetchVector::<GRID_SIZE> {
-                    cube0: table0,
-                    cube1: table1,
-                },
+                TetrahedralAvxFetchVector::<GRID_SIZE> { cube: table },
             )
         }
     }
@@ -442,12 +439,11 @@ impl<const GRID_SIZE: usize, const BINS: usize, U: AsPrimitive<usize>>
     #[inline(always)]
     fn inter3_sse(
         &self,
-        table0: &[SseAlignedF32],
-        table1: &[SseAlignedF32],
+        table: &[SseAlignedF32],
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
+        lut: &[PackedWeightF32; BINS],
     ) -> (AvxVectorSse, AvxVectorSse) {
         unsafe {
             self.interpolate(
@@ -455,10 +451,7 @@ impl<const GRID_SIZE: usize, const BINS: usize, U: AsPrimitive<usize>>
                 in_g,
                 in_b,
                 lut,
-                TetrahedralAvxFetchVector::<GRID_SIZE> {
-                    cube0: table0,
-                    cube1: table1,
-                },
+                TetrahedralAvxFetchVector::<GRID_SIZE> { cube: table },
             )
         }
     }
@@ -472,68 +465,26 @@ impl<const GRID_SIZE: usize> PyramidalAvxFma<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
+        lut: &[PackedWeightF32; BINS],
         r: impl Fetcher<AvxVectorSse>,
     ) -> AvxVectorSse {
-        let (x, y, z, x_n, y_n, z_n, dr, dg, db) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, dr, dg, db) = load_packed_weights(lut, in_r, in_g, in_b);
 
-        let c0 = r.fetch(x, y, z);
+        let (base, ox, oy, oz) = scale_offsets(r.stride(), clamped_offsets::<GRID_SIZE>(x, y, z));
+        let (w_m, w_p, w_q, o_p, o_q) = pyramid_select(dr, dg, db, ox, oy, oz);
 
-        let w0 = AvxVectorSse::from(db);
-        let w1 = AvxVectorSse::from(dr);
-        let w2 = AvxVectorSse::from(dg);
+        // The base of the pyramid is always the face of the two selected axes at the cell origin,
+        // the apex is the far corner; vertices are picked with selects instead of branching.
+        let c0 = r.fetch_at(base);
+        let cp = r.fetch_at(base + o_p);
+        let cq = r.fetch_at(base + o_q);
+        let cpq = r.fetch_at(base + o_p + o_q);
+        let c7 = r.fetch_at(base + (ox + oy + oz));
 
-        if dr > db && dg > db {
-            let w3 = AvxVectorSse::from(dr * dg);
-            let x0 = r.fetch(x_n, y_n, z_n);
-            let x1 = r.fetch(x_n, y_n, z);
-            let x2 = r.fetch(x_n, y, z);
-            let x3 = r.fetch(x, y_n, z);
-
-            let c1 = x0 - x1;
-            let c2 = x2 - c0;
-            let c3 = x3 - c0;
-            let c4 = c0 - x3 - x2 + x1;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            s2.mla(c4, w3)
-        } else if db > dr && dg > dr {
-            let w3 = AvxVectorSse::from(dg * db);
-
-            let x0 = r.fetch(x, y, z_n);
-            let x1 = r.fetch(x_n, y_n, z_n);
-            let x2 = r.fetch(x, y_n, z_n);
-            let x3 = r.fetch(x, y_n, z);
-
-            let c1 = x0 - c0;
-            let c2 = x1 - x2;
-            let c3 = x3 - c0;
-            let c4 = c0 - x3 - x0 + x2;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            s2.mla(c4, w3)
-        } else {
-            let w3 = AvxVectorSse::from(db * dr);
-
-            let x0 = r.fetch(x, y, z_n);
-            let x1 = r.fetch(x_n, y, z);
-            let x2 = r.fetch(x_n, y, z_n);
-            let x3 = r.fetch(x_n, y_n, z_n);
-
-            let c1 = x0 - c0;
-            let c2 = x1 - c0;
-            let c3 = x3 - x2;
-            let c4 = c0 - x1 - x0 + x2;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            s2.mla(c4, w3)
-        }
+        let s0 = c0.mla(c7 - cpq, AvxVectorSse::from(w_m));
+        let s1 = s0.mla(cp - c0, AvxVectorSse::from(w_p));
+        let s2 = s1.mla(cq - c0, AvxVectorSse::from(w_q));
+        s2.mla(c0 - cq - cp + cpq, AvxVectorSse::from(w_p * w_q))
     }
 }
 
@@ -545,56 +496,28 @@ impl<const GRID_SIZE: usize> PrismaticAvxFma<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
+        lut: &[PackedWeightF32; BINS],
         r: impl Fetcher<AvxVectorSse>,
     ) -> AvxVectorSse {
-        let (x, y, z, x_n, y_n, z_n, dr, dg, db) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, dr, dg, db) = load_packed_weights(lut, in_r, in_g, in_b);
 
-        let c0 = r.fetch(x, y, z);
+        let (base, ox, oy, oz) = scale_offsets(r.stride(), tetra_offsets::<GRID_SIZE>(x, y, z));
+        let (w_hi, w_lo, o_hi) = prism_select(dr, db, ox, oz);
 
-        let w0 = AvxVectorSse::from(db);
-        let w1 = AvxVectorSse::from(dr);
-        let w2 = AvxVectorSse::from(dg);
-        let w3 = AvxVectorSse::from(dg * db);
-        let w4 = AvxVectorSse::from(dr * dg);
+        // The prism is walked first along the greater of red and blue, then along the other;
+        // vertices are picked with selects instead of branching.
+        let c0 = r.fetch_at(base);
+        let ch = r.fetch_at(base + o_hi);
+        let c5 = r.fetch_at(base + (ox + oz));
+        let cg = r.fetch_at(base + oy);
+        let chg = r.fetch_at(base + o_hi + oy);
+        let c7 = r.fetch_at(base + (ox + oy + oz));
 
-        if db > dr {
-            let x0 = r.fetch(x, y, z_n);
-            let x1 = r.fetch(x_n, y, z_n);
-            let x2 = r.fetch(x, y_n, z);
-            let x3 = r.fetch(x, y_n, z_n);
-            let x4 = r.fetch(x_n, y_n, z_n);
-
-            let c1 = x0 - c0;
-            let c2 = x1 - x0;
-            let c3 = x2 - c0;
-            let c4 = c0 - x2 - x0 + x3;
-            let c5 = x0 - x3 - x1 + x4;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            let s3 = s2.mla(c4, w3);
-            s3.mla(c5, w4)
-        } else {
-            let x0 = r.fetch(x_n, y, z);
-            let x1 = r.fetch(x_n, y, z_n);
-            let x2 = r.fetch(x, y_n, z);
-            let x3 = r.fetch(x_n, y_n, z);
-            let x4 = r.fetch(x_n, y_n, z_n);
-
-            let c1 = x1 - x0;
-            let c2 = x0 - c0;
-            let c3 = x2 - c0;
-            let c4 = x0 - x3 - x1 + x4;
-            let c5 = c0 - x2 - x0 + x3;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            let s3 = s2.mla(c4, w3);
-            s3.mla(c5, w4)
-        }
+        let s0 = c0.mla(ch - c0, AvxVectorSse::from(w_hi));
+        let s1 = s0.mla(c5 - ch, AvxVectorSse::from(w_lo));
+        let s2 = s1.mla(cg - c0, AvxVectorSse::from(dg));
+        let s3 = s2.mla(c0 - cg - ch + chg, AvxVectorSse::from(dg * w_hi));
+        s3.mla(ch - chg - c5 + c7, AvxVectorSse::from(w_lo * dg))
     }
 }
 
@@ -606,84 +529,29 @@ impl<const GRID_SIZE: usize> PrismaticAvxFmaDouble<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
-        r0: impl Fetcher<AvxVectorSse>,
-        r1: impl Fetcher<AvxVectorSse>,
+        lut: &[PackedWeightF32; BINS],
+        rv: impl Fetcher<AvxVector>,
     ) -> (AvxVectorSse, AvxVectorSse) {
-        let (x, y, z, x_n, y_n, z_n, dr, dg, db) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, dr, dg, db) = load_packed_weights(lut, in_r, in_g, in_b);
 
-        let c0_0 = r0.fetch(x, y, z);
-        let c0_1 = r1.fetch(x, y, z);
+        let (base, ox, oy, oz) = scale_offsets(rv.stride(), tetra_offsets::<GRID_SIZE>(x, y, z));
+        let (w_hi, w_lo, o_hi) = prism_select(dr, db, ox, oz);
 
-        let w0 = AvxVector::from(db);
-        let w1 = AvxVector::from(dr);
-        let w2 = AvxVector::from(dg);
-        let w3 = AvxVector::from(dg * db);
-        let w4 = AvxVector::from(dr * dg);
+        // The prism is walked first along the greater of red and blue, then along the other;
+        // vertices are picked with selects instead of branching.
+        let c0 = rv.fetch_at(base);
+        let ch = rv.fetch_at(base + o_hi);
+        let c5 = rv.fetch_at(base + (ox + oz));
+        let cg = rv.fetch_at(base + oy);
+        let chg = rv.fetch_at(base + o_hi + oy);
+        let c7 = rv.fetch_at(base + (ox + oy + oz));
 
-        let c0 = AvxVector::from_sse(c0_0, c0_1);
-
-        if db > dr {
-            let x0_0 = r0.fetch(x, y, z_n);
-            let x1_0 = r0.fetch(x_n, y, z_n);
-            let x2_0 = r0.fetch(x, y_n, z);
-            let x3_0 = r0.fetch(x, y_n, z_n);
-            let x4_0 = r0.fetch(x_n, y_n, z_n);
-
-            let x0_1 = r1.fetch(x, y, z_n);
-            let x1_1 = r1.fetch(x_n, y, z_n);
-            let x2_1 = r1.fetch(x, y_n, z);
-            let x3_1 = r1.fetch(x, y_n, z_n);
-            let x4_1 = r1.fetch(x_n, y_n, z_n);
-
-            let x0 = AvxVector::from_sse(x0_0, x0_1);
-            let x1 = AvxVector::from_sse(x1_0, x1_1);
-            let x2 = AvxVector::from_sse(x2_0, x2_1);
-            let x3 = AvxVector::from_sse(x3_0, x3_1);
-            let x4 = AvxVector::from_sse(x4_0, x4_1);
-
-            let c1 = x0 - c0;
-            let c2 = x1 - x0;
-            let c3 = x2 - c0;
-            let c4 = c0 - x2 - x0 + x3;
-            let c5 = x0 - x3 - x1 + x4;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            let s3 = s2.mla(c4, w3);
-            s3.mla(c5, w4).split()
-        } else {
-            let x0_0 = r0.fetch(x_n, y, z);
-            let x1_0 = r0.fetch(x_n, y, z_n);
-            let x2_0 = r0.fetch(x, y_n, z);
-            let x3_0 = r0.fetch(x_n, y_n, z);
-            let x4_0 = r0.fetch(x_n, y_n, z_n);
-
-            let x0_1 = r1.fetch(x_n, y, z);
-            let x1_1 = r1.fetch(x_n, y, z_n);
-            let x2_1 = r1.fetch(x, y_n, z);
-            let x3_1 = r1.fetch(x_n, y_n, z);
-            let x4_1 = r1.fetch(x_n, y_n, z_n);
-
-            let x0 = AvxVector::from_sse(x0_0, x0_1);
-            let x1 = AvxVector::from_sse(x1_0, x1_1);
-            let x2 = AvxVector::from_sse(x2_0, x2_1);
-            let x3 = AvxVector::from_sse(x3_0, x3_1);
-            let x4 = AvxVector::from_sse(x4_0, x4_1);
-
-            let c1 = x1 - x0;
-            let c2 = x0 - c0;
-            let c3 = x2 - c0;
-            let c4 = x0 - x3 - x1 + x4;
-            let c5 = c0 - x2 - x0 + x3;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            let s3 = s2.mla(c4, w3);
-            s3.mla(c5, w4).split()
-        }
+        let s0 = c0.mla(ch - c0, AvxVector::from(w_hi));
+        let s1 = s0.mla(c5 - ch, AvxVector::from(w_lo));
+        let s2 = s1.mla(cg - c0, AvxVector::from(dg));
+        let s3 = s2.mla(c0 - cg - ch + chg, AvxVector::from(dg * w_hi));
+        s3.mla(ch - chg - c5 + c7, AvxVector::from(w_lo * dg))
+            .split()
     }
 }
 
@@ -695,103 +563,27 @@ impl<const GRID_SIZE: usize> PyramidAvxFmaDouble<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
-        r0: impl Fetcher<AvxVectorSse>,
-        r1: impl Fetcher<AvxVectorSse>,
+        lut: &[PackedWeightF32; BINS],
+        rv: impl Fetcher<AvxVector>,
     ) -> (AvxVectorSse, AvxVectorSse) {
-        let (x, y, z, x_n, y_n, z_n, dr, dg, db) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, dr, dg, db) = load_packed_weights(lut, in_r, in_g, in_b);
 
-        let c0_0 = r0.fetch(x, y, z);
-        let c0_1 = r1.fetch(x, y, z);
+        let (base, ox, oy, oz) = scale_offsets(rv.stride(), clamped_offsets::<GRID_SIZE>(x, y, z));
+        let (w_m, w_p, w_q, o_p, o_q) = pyramid_select(dr, dg, db, ox, oy, oz);
 
-        let w0 = AvxVector::from(db);
-        let w1 = AvxVector::from(dr);
-        let w2 = AvxVector::from(dg);
+        // The base of the pyramid is always the face of the two selected axes at the cell origin,
+        // the apex is the far corner; vertices are picked with selects instead of branching.
+        let c0 = rv.fetch_at(base);
+        let cp = rv.fetch_at(base + o_p);
+        let cq = rv.fetch_at(base + o_q);
+        let cpq = rv.fetch_at(base + o_p + o_q);
+        let c7 = rv.fetch_at(base + (ox + oy + oz));
 
-        let c0 = AvxVector::from_sse(c0_0, c0_1);
-
-        if dr > db && dg > db {
-            let w3 = AvxVector::from(dr * dg);
-
-            let x0_0 = r0.fetch(x_n, y_n, z_n);
-            let x1_0 = r0.fetch(x_n, y_n, z);
-            let x2_0 = r0.fetch(x_n, y, z);
-            let x3_0 = r0.fetch(x, y_n, z);
-
-            let x0_1 = r1.fetch(x_n, y_n, z_n);
-            let x1_1 = r1.fetch(x_n, y_n, z);
-            let x2_1 = r1.fetch(x_n, y, z);
-            let x3_1 = r1.fetch(x, y_n, z);
-
-            let x0 = AvxVector::from_sse(x0_0, x0_1);
-            let x1 = AvxVector::from_sse(x1_0, x1_1);
-            let x2 = AvxVector::from_sse(x2_0, x2_1);
-            let x3 = AvxVector::from_sse(x3_0, x3_1);
-
-            let c1 = x0 - x1;
-            let c2 = x2 - c0;
-            let c3 = x3 - c0;
-            let c4 = c0 - x3 - x2 + x1;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            s2.mla(c4, w3).split()
-        } else if db > dr && dg > dr {
-            let w3 = AvxVector::from(dg * db);
-
-            let x0_0 = r0.fetch(x, y, z_n);
-            let x1_0 = r0.fetch(x_n, y_n, z_n);
-            let x2_0 = r0.fetch(x, y_n, z_n);
-            let x3_0 = r0.fetch(x, y_n, z);
-
-            let x0_1 = r1.fetch(x, y, z_n);
-            let x1_1 = r1.fetch(x_n, y_n, z_n);
-            let x2_1 = r1.fetch(x, y_n, z_n);
-            let x3_1 = r1.fetch(x, y_n, z);
-
-            let x0 = AvxVector::from_sse(x0_0, x0_1);
-            let x1 = AvxVector::from_sse(x1_0, x1_1);
-            let x2 = AvxVector::from_sse(x2_0, x2_1);
-            let x3 = AvxVector::from_sse(x3_0, x3_1);
-
-            let c1 = x0 - c0;
-            let c2 = x1 - x2;
-            let c3 = x3 - c0;
-            let c4 = c0 - x3 - x0 + x2;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            s2.mla(c4, w3).split()
-        } else {
-            let w3 = AvxVector::from(db * dr);
-
-            let x0_0 = r0.fetch(x, y, z_n);
-            let x1_0 = r0.fetch(x_n, y, z);
-            let x2_0 = r0.fetch(x_n, y, z_n);
-            let x3_0 = r0.fetch(x_n, y_n, z_n);
-
-            let x0_1 = r1.fetch(x, y, z_n);
-            let x1_1 = r1.fetch(x_n, y, z);
-            let x2_1 = r1.fetch(x_n, y, z_n);
-            let x3_1 = r1.fetch(x_n, y_n, z_n);
-
-            let x0 = AvxVector::from_sse(x0_0, x0_1);
-            let x1 = AvxVector::from_sse(x1_0, x1_1);
-            let x2 = AvxVector::from_sse(x2_0, x2_1);
-            let x3 = AvxVector::from_sse(x3_0, x3_1);
-
-            let c1 = x0 - c0;
-            let c2 = x1 - c0;
-            let c3 = x3 - x2;
-            let c4 = c0 - x1 - x0 + x2;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            s2.mla(c4, w3).split()
-        }
+        let s0 = c0.mla(c7 - cpq, AvxVector::from(w_m));
+        let s1 = s0.mla(cp - c0, AvxVector::from(w_p));
+        let s2 = s1.mla(cq - c0, AvxVector::from(w_q));
+        s2.mla(c0 - cq - cp + cpq, AvxVector::from(w_p * w_q))
+            .split()
     }
 }
 
@@ -803,56 +595,57 @@ impl<const GRID_SIZE: usize> TetrahedralAvxFmaDouble<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
+        lut: &[PackedWeightF32; BINS],
         rv: impl Fetcher<AvxVector>,
     ) -> (AvxVectorSse, AvxVectorSse) {
-        let (x, y, z, x_n, y_n, z_n, rx, ry, rz) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, rx, ry, rz) = load_packed_weights(lut, in_r, in_g, in_b);
 
-        let c0 = rv.fetch(x, y, z);
+        let (base, ox, oy, oz) = scale_offsets(rv.stride(), tetra_offsets::<GRID_SIZE>(x, y, z));
+        let (w_max, w_mid, w_min, o_max, o_min) = tetra_sort_f32(rx, ry, rz, ox, oy, oz);
 
-        let w0 = AvxVector::from(rx);
-        let w1 = AvxVector::from(ry);
-        let w2 = AvxVector::from(rz);
+        // Walk the tetrahedron along axes ordered by descending weight;
+        // the four vertices are picked with selects instead of branching.
+        let c0 = rv.fetch_at(base);
+        let ca = rv.fetch_at(base + o_max);
+        let cb = rv.fetch_at(base + (ox + oy + oz) - o_min);
+        let c7 = rv.fetch_at(base + (ox + oy + oz));
 
-        let c2;
-        let c1;
-        let c3;
-        if rx >= ry {
-            if ry >= rz {
-                //rx >= ry && ry >= rz
-                c1 = rv.fetch(x_n, y, z) - c0;
-                c2 = rv.fetch(x_n, y_n, z) - rv.fetch(x_n, y, z);
-                c3 = rv.fetch(x_n, y_n, z_n) - rv.fetch(x_n, y_n, z);
-            } else if rx >= rz {
-                //rx >= rz && rz >= ry
-                c1 = rv.fetch(x_n, y, z) - c0;
-                c2 = rv.fetch(x_n, y_n, z_n) - rv.fetch(x_n, y, z_n);
-                c3 = rv.fetch(x_n, y, z_n) - rv.fetch(x_n, y, z);
-            } else {
-                //rz > rx && rx >= ry
-                c1 = rv.fetch(x_n, y, z_n) - rv.fetch(x, y, z_n);
-                c2 = rv.fetch(x_n, y_n, z_n) - rv.fetch(x_n, y, z_n);
-                c3 = rv.fetch(x, y, z_n) - c0;
-            }
-        } else if rx >= rz {
-            //ry > rx && rx >= rz
-            c1 = rv.fetch(x_n, y_n, z) - rv.fetch(x, y_n, z);
-            c2 = rv.fetch(x, y_n, z) - c0;
-            c3 = rv.fetch(x_n, y_n, z_n) - rv.fetch(x_n, y_n, z);
-        } else if ry >= rz {
-            //ry >= rz && rz > rx
-            c1 = rv.fetch(x_n, y_n, z_n) - rv.fetch(x, y_n, z_n);
-            c2 = rv.fetch(x, y_n, z) - c0;
-            c3 = rv.fetch(x, y_n, z_n) - rv.fetch(x, y_n, z);
-        } else {
-            //rz > ry && ry > rx
-            c1 = rv.fetch(x_n, y_n, z_n) - rv.fetch(x, y_n, z_n);
-            c2 = rv.fetch(x, y_n, z_n) - rv.fetch(x, y, z_n);
-            c3 = rv.fetch(x, y, z_n) - c0;
+        let s0 = c0.mla(ca - c0, AvxVector::from(w_max));
+        let s1 = s0.mla(cb - ca, AvxVector::from(w_mid));
+        s1.mla(c7 - cb, AvxVector::from(w_min)).split()
+    }
+}
+
+impl<const GRID_SIZE: usize> TetrahedralAvxSseFetchVector<'_, GRID_SIZE> {
+    /// Loads grid node at `offset` together with its `z + 1` neighbour, which is adjacent in memory.
+    ///
+    /// LUT carries padding entries so it is in bounds for the last node,
+    /// see [crate::conversions::interpolator::lut_edge_padding].
+    #[inline(always)]
+    fn fetch_z_pair(&self, offset: u32) -> AvxVector {
+        AvxVector {
+            v: unsafe { _mm256_loadu_ps(self.cube.as_ptr().add(offset as usize).cast()) },
         }
-        let s0 = c0.mla(c1, w0);
-        let s1 = s0.mla(c2, w1);
-        s1.mla(c3, w2).split()
+    }
+
+    /// Bilinear over x, y for nodes at `z` and `z + 1` at once, returns `[at z | at z + 1]`.
+    #[inline(always)]
+    fn bilinear_z_pair(&self, x: i32, y: i32, z: i32, w0: AvxVector, w1: AvxVector) -> AvxVector {
+        let g = GRID_SIZE as u32;
+        let bx = x as u32 * (g * g);
+        let bx_n = bx + g * g;
+        let by = y as u32 * g + z as u32;
+        let by_n = by + g;
+
+        let x000 = self.fetch_z_pair(bx + by);
+        let x010 = self.fetch_z_pair(bx + by_n);
+        let x011 = self.fetch_z_pair(bx_n + by);
+        let x111 = self.fetch_z_pair(bx_n + by_n);
+
+        let c00 = x000.neg_mla(x000, w0).mla(x011, w0);
+        let c10 = x010.neg_mla(x010, w0).mla(x111, w0);
+
+        c00.neg_mla(c00, w1).mla(c10, w1)
     }
 }
 
@@ -863,39 +656,35 @@ impl<const GRID_SIZE: usize> TrilinearAvxFmaDouble<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
-        rv: impl Fetcher<AvxVector>,
+        lut: &[PackedWeightF32; BINS],
+        rv: TetrahedralAvxFetchVector<'_, GRID_SIZE>,
     ) -> (AvxVectorSse, AvxVectorSse) {
-        let (x, y, z, x_n, y_n, z_n, rx, ry, rz) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, rx, ry, rz) = load_packed_weights(lut, in_r, in_g, in_b);
+        let (n, ox, oy, oz) = scale_offsets(rv.stride(), tetra_offsets::<GRID_SIZE>(x, y, z));
 
         let w0 = AvxVector::from(rx);
         let w1 = AvxVector::from(ry);
         let w2 = AvxVector::from(rz);
 
-        let c000 = rv.fetch(x, y, z);
-        let c100 = rv.fetch(x_n, y, z);
-        let c010 = rv.fetch(x, y_n, z);
-        let c110 = rv.fetch(x_n, y_n, z);
-        let c001 = rv.fetch(x, y, z_n);
-        let c101 = rv.fetch(x_n, y, z_n);
-        let c011 = rv.fetch(x, y_n, z_n);
-        let c111 = rv.fetch(x_n, y_n, z_n);
+        // every load carries both K planes of a node
+        let c000 = rv.fetch_at(n);
+        let c100 = rv.fetch_at(n + ox);
+        let c010 = rv.fetch_at(n + oy);
+        let c110 = rv.fetch_at(n + ox + oy);
+        let c001 = rv.fetch_at(n + oz);
+        let c101 = rv.fetch_at(n + ox + oz);
+        let c011 = rv.fetch_at(n + oy + oz);
+        let c111 = rv.fetch_at(n + ox + oy + oz);
 
-        let dx = AvxVector::from(rx);
+        let c00 = c000.neg_mla(c000, w0).mla(c100, w0);
+        let c10 = c010.neg_mla(c010, w0).mla(c110, w0);
+        let c01 = c001.neg_mla(c001, w0).mla(c101, w0);
+        let c11 = c011.neg_mla(c011, w0).mla(c111, w0);
 
-        let c00 = c000.neg_mla(c000, dx).mla(c100, w0);
-        let c10 = c010.neg_mla(c010, dx).mla(c110, w0);
-        let c01 = c001.neg_mla(c001, dx).mla(c101, w0);
-        let c11 = c011.neg_mla(c011, dx).mla(c111, w0);
+        let c0 = c00.neg_mla(c00, w1).mla(c10, w1);
+        let c1 = c01.neg_mla(c01, w1).mla(c11, w1);
 
-        let dy = AvxVector::from(ry);
-
-        let c0 = c00.neg_mla(c00, dy).mla(c10, w1);
-        let c1 = c01.neg_mla(c01, dy).mla(c11, w1);
-
-        let dz = AvxVector::from(rz);
-
-        c0.neg_mla(c0, dz).mla(c1, w2).split()
+        c0.neg_mla(c0, w2).mla(c1, w2).split()
     }
 }
 
@@ -906,33 +695,16 @@ impl<const GRID_SIZE: usize> TrilinearAvxFma<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
-        r: impl Fetcher<AvxVectorSse>,
+        lut: &[PackedWeightF32; BINS],
+        r: TetrahedralAvxSseFetchVector<'_, GRID_SIZE>,
     ) -> AvxVectorSse {
-        let (x, y, z, x_n, y_n, z_n, dr, dg, db) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, dr, dg, db) = load_packed_weights(lut, in_r, in_g, in_b);
 
         let w0 = AvxVector::from(dr);
         let w1 = AvxVector::from(dg);
         let w2 = AvxVectorSse::from(db);
 
-        let c000 = r.fetch(x, y, z);
-        let c100 = r.fetch(x_n, y, z);
-        let c010 = r.fetch(x, y_n, z);
-        let c110 = r.fetch(x_n, y_n, z);
-        let c001 = r.fetch(x, y, z_n);
-        let c101 = r.fetch(x_n, y, z_n);
-        let c011 = r.fetch(x, y_n, z_n);
-        let c111 = r.fetch(x_n, y_n, z_n);
-
-        let x000 = AvxVector::from_sse(c000, c001);
-        let x010 = AvxVector::from_sse(c010, c011);
-        let x011 = AvxVector::from_sse(c100, c101);
-        let x111 = AvxVector::from_sse(c110, c111);
-
-        let c00 = x000.neg_mla(x000, w0).mla(x011, w0);
-        let c10 = x010.neg_mla(x010, w0).mla(x111, w0);
-
-        let z0 = c00.neg_mla(c00, w1).mla(c10, w1);
+        let z0 = r.bilinear_z_pair(x, y, z, w0, w1);
 
         let (c0, c1) = z0.split();
 
@@ -943,6 +715,7 @@ impl<const GRID_SIZE: usize> TrilinearAvxFma<GRID_SIZE> {
 #[cfg(all(test, feature = "options"))]
 mod tests {
     use super::*;
+    use crate::conversions::interpolator::{BarycentricWeight, PackedWeight};
 
     #[target_feature(enable = "avx2", enable = "fma")]
     unsafe fn sse_lanes(v: AvxVectorSse) -> [f32; 4] {
@@ -963,7 +736,7 @@ mod tests {
     }
 
     #[test]
-    fn prismatic_double_high_half_matches_independent_table1_interpolation() {
+    fn prismatic_double_halves_match_independent_table_interpolation() {
         if !std::arch::is_x86_feature_detected!("avx2")
             || !std::arch::is_x86_feature_detected!("fma")
         {
@@ -972,28 +745,39 @@ mod tests {
 
         let table0 = make_table(10.0);
         let table1 = make_table(1000.0);
+        // K-inner layout of the two planes: a node is `[plane 0, plane 1, copy of plane 1]`
+        let k_inner = table0
+            .iter()
+            .zip(table1.iter())
+            .flat_map(|(&a, &b)| [a, b, b])
+            .collect::<Vec<_>>();
         let weights = [
-            BarycentricWeight {
+            PackedWeightF32::pack(BarycentricWeight {
                 x: 0,
                 x_n: 1,
                 w: 0.25,
-            },
-            BarycentricWeight {
+            }),
+            PackedWeightF32::pack(BarycentricWeight {
                 x: 0,
                 x_n: 1,
                 w: 0.5,
-            },
-            BarycentricWeight {
+            }),
+            PackedWeightF32::pack(BarycentricWeight {
                 x: 0,
                 x_n: 1,
                 w: 0.75,
-            },
+            }),
         ];
 
         let interpolator = PrismaticAvxFmaDouble::<2> {};
         let single = PrismaticAvxFma::<2> {};
-        let (_, high) = interpolator.inter3_sse(&table0, &table1, 0usize, 1usize, 2usize, &weights);
+        let (low, high) = interpolator.inter3_sse(&k_inner, 0usize, 1usize, 2usize, &weights);
+        let expected_low = single.inter3_sse(&table0, 0usize, 1usize, 2usize, &weights);
         let expected_high = single.inter3_sse(&table1, 0usize, 1usize, 2usize, &weights);
+
+        let low = unsafe { sse_lanes(low) };
+        let expected_low = unsafe { sse_lanes(expected_low) };
+        assert_eq!(low, expected_low);
 
         let high = unsafe { sse_lanes(high) };
         let expected_high = unsafe { sse_lanes(expected_high) };

@@ -29,7 +29,7 @@
 #![cfg(feature = "avx_luts")]
 use crate::conversions::LutBarycentricReduction;
 use crate::conversions::avx::interpolator_q0_15::*;
-use crate::conversions::interpolator::BarycentricWeight;
+use crate::conversions::interpolator::PackedWeightQ0_15;
 use crate::transform::PointeeSizeExpressible;
 use crate::{CmsError, DataColorSpace, InterpolationMethod, Layout, TransformExecutor};
 use num_traits::AsPrimitive;
@@ -50,7 +50,7 @@ pub(crate) struct TransformLut3x3AvxQ0_15<
     pub(crate) _phantom: PhantomData<T>,
     pub(crate) _phantom2: PhantomData<U>,
     pub(crate) interpolation_method: InterpolationMethod,
-    pub(crate) weights: Box<[BarycentricWeight<i16>; BINS]>,
+    pub(crate) weights: Box<[PackedWeightQ0_15; BINS]>,
     pub(crate) color_space: DataColorSpace,
     pub(crate) is_linear: bool,
 }

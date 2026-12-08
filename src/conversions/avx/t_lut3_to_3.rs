@@ -28,11 +28,13 @@
  */
 #![cfg(feature = "avx_luts")]
 use crate::conversions::LutBarycentricReduction;
-use crate::conversions::avx::assert_barycentric_lut_size_precondition;
 use crate::conversions::avx::interpolator::*;
 use crate::conversions::avx::interpolator_q0_15::AvxAlignedI16;
 use crate::conversions::avx::t_lut3_to_3_q0_15::TransformLut3x3AvxQ0_15;
-use crate::conversions::interpolator::BarycentricWeight;
+use crate::conversions::interpolator::{
+    BarycentricWeight, PackedWeightF32, PackedWeightQ0_15, lut_edge_padding, pack_weights,
+    pack_weights_f32,
+};
 use crate::conversions::lut_transforms::Lut3x3Factory;
 use crate::transform::PointeeSizeExpressible;
 use crate::{
@@ -58,7 +60,7 @@ struct TransformLut3x3AvxFma<
     _phantom: PhantomData<T>,
     _phantom2: PhantomData<U>,
     interpolation_method: InterpolationMethod,
-    weights: Box<[BarycentricWeight<f32>; BINS]>,
+    weights: Box<[PackedWeightF32; BINS]>,
     color_space: DataColorSpace,
     is_linear: bool,
 }
@@ -249,11 +251,12 @@ impl Lut3x3Factory for AvxLut3x3Factory {
                         0,
                     ])
                 })
+                .chain((0..lut_edge_padding::<GRID_SIZE>()).map(|_| AvxAlignedI16([0; 4])))
                 .collect::<Vec<_>>();
             return match options.barycentric_weight_scale {
                 BarycentricWeightScale::Low => {
                     let bins = BarycentricWeight::<i16>::create_ranged_256::<GRID_SIZE>();
-                    assert_barycentric_lut_size_precondition::<i16, GRID_SIZE>(bins.as_slice());
+                    let bins = pack_weights::<PackedWeightQ0_15, GRID_SIZE, _>(&bins, lut.len(), 1);
                     Arc::new(TransformLut3x3AvxQ0_15::<
                         T,
                         u8,
@@ -276,7 +279,7 @@ impl Lut3x3Factory for AvxLut3x3Factory {
                 #[cfg(feature = "options")]
                 BarycentricWeightScale::High => {
                     let bins = BarycentricWeight::<i16>::create_binned::<GRID_SIZE, BINS>();
-                    assert_barycentric_lut_size_precondition::<i16, GRID_SIZE>(bins.as_slice());
+                    let bins = pack_weights::<PackedWeightQ0_15, GRID_SIZE, _>(&bins, lut.len(), 1);
                     Arc::new(TransformLut3x3AvxQ0_15::<
                         T,
                         u16,
@@ -307,11 +310,17 @@ impl Lut3x3Factory for AvxLut3x3Factory {
             .0
             .iter()
             .map(|x| SseAlignedF32([x[0], x[1], x[2], 0f32]))
+            .chain((0..lut_edge_padding::<GRID_SIZE>()).map(|_| SseAlignedF32([0f32; 4])))
             .collect::<Vec<_>>();
         match options.barycentric_weight_scale {
             BarycentricWeightScale::Low => {
                 let bins = BarycentricWeight::<f32>::create_ranged_256::<GRID_SIZE>();
-                assert_barycentric_lut_size_precondition::<f32, GRID_SIZE>(bins.as_slice());
+                let bins = pack_weights_f32::<GRID_SIZE, _>(
+                    &bins,
+                    lut.len(),
+                    1,
+                    options.interpolation_method,
+                );
                 Arc::new(TransformLut3x3AvxFma::<
                     T,
                     u8,
@@ -334,7 +343,12 @@ impl Lut3x3Factory for AvxLut3x3Factory {
             #[cfg(feature = "options")]
             BarycentricWeightScale::High => {
                 let bins = BarycentricWeight::<f32>::create_binned::<GRID_SIZE, BINS>();
-                assert_barycentric_lut_size_precondition::<f32, GRID_SIZE>(bins.as_slice());
+                let bins = pack_weights_f32::<GRID_SIZE, _>(
+                    &bins,
+                    lut.len(),
+                    1,
+                    options.interpolation_method,
+                );
                 Arc::new(TransformLut3x3AvxFma::<
                     T,
                     u16,

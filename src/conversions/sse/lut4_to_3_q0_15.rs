@@ -28,7 +28,7 @@
  */
 #![cfg(feature = "sse_luts")]
 use crate::conversions::LutBarycentricReduction;
-use crate::conversions::interpolator::BarycentricWeight;
+use crate::conversions::interpolator::{PackedWeight, PackedWeightQ0_15};
 use crate::conversions::sse::interpolator_q0_15::*;
 use crate::transform::PointeeSizeExpressible;
 use crate::{CmsError, DataColorSpace, InterpolationMethod, Layout, TransformExecutor};
@@ -52,7 +52,7 @@ pub(crate) struct TransformLut4To3SseQ0_15<
     pub(crate) _phantom: PhantomData<T>,
     pub(crate) _phantom1: PhantomData<U>,
     pub(crate) interpolation_method: InterpolationMethod,
-    pub(crate) weights: Box<[BarycentricWeight<i16>; BINS]>,
+    pub(crate) weights: Box<[PackedWeightQ0_15; BINS]>,
     pub(crate) color_space: DataColorSpace,
     pub(crate) is_linear: bool,
 }
@@ -76,12 +76,10 @@ where
         &self,
         src: &[T],
         dst: &mut [T],
-        interpolator: impl SseMdInterpolationQ0_15<BINS, U>,
+        interpolator: impl SseMdInterpolationQ0_15Double<BINS, U>,
     ) {
         let cn = Layout::from(LAYOUT);
         let channels = cn.channels();
-        let grid_size = GRID_SIZE as i32;
-        let grid_size3 = grid_size * grid_size * grid_size;
 
         let f_value_scale = _mm_set1_ps(1. / ((1 << 14i32) - 1) as f32);
         let max_value = ((1u32 << BIT_DEPTH) - 1).as_();
@@ -110,22 +108,19 @@ where
                 src[3],
             );
 
-            let k_weights = self.weights[k.as_()];
+            let (w, t) = self.weights[k.as_().min(BINS - 1)].unpack();
+            // both K planes of a node are adjacent
+            let table = &self.lut[w as usize..];
 
-            let w: i32 = k_weights.x;
-            let w_n: i32 = k_weights.x_n;
-            const Q: i16 = ((1i32 << 15) - 1) as i16;
-            let t: i16 = k_weights.w;
-            let t_n: i16 = Q - t;
+            let v = interpolator
+                .inter3_sse_k_pair(table, c, m, y, &self.weights)
+                .v;
+            let (a0, b0) = (v, _mm_srli_si128::<8>(v));
 
-            let table1 = &self.lut[(w * grid_size3) as usize..];
-            let table2 = &self.lut[(w_n * grid_size3) as usize..];
-
-            let a0 = interpolator.inter3_sse(table1, c, m, y, &self.weights).v;
-            let b0 = interpolator.inter3_sse(table2, c, m, y, &self.weights).v;
-
-            let hp = _mm_mulhrs_epi16(_mm_set1_epi16(t_n), a0);
-            let v = _mm_add_epi16(hp, _mm_mulhrs_epi16(b0, _mm_set1_epi16(t)));
+            let v = _mm_add_epi16(
+                a0,
+                _mm_mulhrs_epi16(_mm_subs_epi16(b0, a0), _mm_set1_epi16(t)),
+            );
 
             if T::FINITE {
                 let mut o = _mm_max_epi16(v, _mm_setzero_si128());

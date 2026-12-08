@@ -27,13 +27,20 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "neon_luts")]
-use crate::conversions::interpolator::{BarycentricWeight, load_bary_weights};
+use crate::conversions::interpolator::{
+    PackedWeightQ0_15, k_inner_stride, load_packed_weights, scale_offsets, tetra_offsets,
+};
+#[cfg(feature = "options")]
+use crate::conversions::interpolator::{
+    clamped_offsets, prism_select, pyramid_select, tetra_sort_i16,
+};
 use crate::conversions::simd::aarch64::vld1_s16;
 use num_traits::AsPrimitive;
 use std::arch::aarch64::*;
 use std::ops::{Add, Mul, Sub};
 
 #[repr(align(8), C)]
+#[derive(Copy, Clone, Default)]
 pub(crate) struct NeonAlignedI16x4(pub(crate) [i16; 4]);
 
 #[cfg(feature = "options")]
@@ -58,17 +65,27 @@ pub(crate) struct TrilinearNeonQ0_15Double<const GRID_SIZE: usize> {}
 #[cfg(feature = "options")]
 pub(crate) struct TetrahedralNeonQ0_15Double<const GRID_SIZE: usize> {}
 
+#[cfg_attr(not(feature = "options"), allow(dead_code))]
 trait Fetcher<T> {
+    #[allow(dead_code)]
     fn fetch(&self, x: i32, y: i32, z: i32) -> T;
+    /// Fetches by a flat offset that was already composed from in-range grid positions.
+    fn fetch_at(&self, offset: u32) -> T;
+    /// Number of LUT entries a grid node takes, `fetch_at` takes offsets in entries.
+    #[inline(always)]
+    fn stride(&self) -> u32 {
+        1
+    }
 }
 
 struct TetrahedralNeonQ0_15FetchVector<'a, const GRID_SIZE: usize> {
     cube: &'a [NeonAlignedI16x4],
 }
 
+/// Reads a node of the K-inner 4D LUT with both of its K planes,
+/// see [crate::conversions::interpolator::collect_k_inner].
 struct TetrahedralNeonQ0_15FetchVectorDouble<'a, const GRID_SIZE: usize> {
-    cube0: &'a [NeonAlignedI16x4],
-    cube1: &'a [NeonAlignedI16x4],
+    cube: &'a [NeonAlignedI16x4],
 }
 
 #[derive(Copy, Clone)]
@@ -160,6 +177,7 @@ impl Add<NeonVectorQ0_15Double> for NeonVectorQ0_15Double {
 }
 
 impl NeonVectorQ0_15 {
+    #[cfg_attr(not(feature = "options"), allow(dead_code))]
     #[inline]
     #[target_feature(enable = "rdm")]
     fn mla(&self, b: NeonVectorQ0_15, c: NeonVectorQ0_15) -> NeonVectorQ0_15 {
@@ -169,27 +187,8 @@ impl NeonVectorQ0_15 {
     }
 }
 
-impl NeonVectorQ0_15 {
-    #[inline]
-    #[target_feature(enable = "rdm")]
-    fn neg_mla(&self, b: NeonVectorQ0_15, c: NeonVectorQ0_15) -> NeonVectorQ0_15 {
-        NeonVectorQ0_15 {
-            v: vqrdmlsh_s16(self.v, b.v, c.v),
-        }
-    }
-}
-
 impl NeonVectorQ0_15Double {
-    #[inline]
-    #[target_feature(enable = "rdm")]
-    fn neg_mla(&self, b: NeonVectorQ0_15Double, c: NeonVectorQ0_15Double) -> NeonVectorQ0_15Double {
-        NeonVectorQ0_15Double {
-            v: vqrdmlshq_s16(self.v, b.v, c.v),
-        }
-    }
-}
-
-impl NeonVectorQ0_15Double {
+    #[cfg_attr(not(feature = "options"), allow(dead_code))]
     #[inline]
     #[target_feature(enable = "rdm")]
     fn mla(&self, b: NeonVectorQ0_15Double, c: NeonVectorQ0_15) -> NeonVectorQ0_15Double {
@@ -214,7 +213,7 @@ impl NeonVectorQ0_15Double {
 }
 
 /// LUT size here is always fixed size (GRID_SIZE^3) and its use
-/// is hardened at [crate::conversions::neon::assert_barycentric_lut_size_precondition].
+/// is hardened at [crate::conversions::interpolator::pack_weights].
 impl<const GRID_SIZE: usize> Fetcher<NeonVectorQ0_15>
     for TetrahedralNeonQ0_15FetchVector<'_, GRID_SIZE>
 {
@@ -222,32 +221,41 @@ impl<const GRID_SIZE: usize> Fetcher<NeonVectorQ0_15>
         let offset = (x as u32 * (GRID_SIZE as u32 * GRID_SIZE as u32)
             + y as u32 * GRID_SIZE as u32
             + z as u32) as usize;
-        let jx = unsafe { self.cube.get_unchecked(offset..) };
+        self.fetch_at(offset as u32)
+    }
+
+    #[inline(always)]
+    fn fetch_at(&self, offset: u32) -> NeonVectorQ0_15 {
+        let jx = unsafe { self.cube.get_unchecked(offset as usize) };
         NeonVectorQ0_15 {
-            v: unsafe { vld1_s16(&jx.get_unchecked(0).0) },
+            v: unsafe { vld1_s16(&jx.0) },
         }
     }
 }
 
-/// LUT size here is always fixed size (GRID_SIZE^3) and its use
-/// is hardened at [crate::conversions::neon::assert_barycentric_lut_size_precondition].
+/// LUT size here is always fixed and its use is hardened at
+/// [crate::conversions::interpolator::assert_k_inner_lut].
 impl<const GRID_SIZE: usize> Fetcher<NeonVectorQ0_15Double>
     for TetrahedralNeonQ0_15FetchVectorDouble<'_, GRID_SIZE>
 {
     fn fetch(&self, x: i32, y: i32, z: i32) -> NeonVectorQ0_15Double {
-        let offset = (x as u32 * (GRID_SIZE as u32 * GRID_SIZE as u32)
+        let offset = x as u32 * (GRID_SIZE as u32 * GRID_SIZE as u32)
             + y as u32 * GRID_SIZE as u32
-            + z as u32) as usize;
-        let jx0 = unsafe { self.cube0.get_unchecked(offset..) };
-        let jx1 = unsafe { self.cube1.get_unchecked(offset..) };
+            + z as u32;
+        self.fetch_at(offset * self.stride())
+    }
+
+    /// Both K planes of a node are adjacent, `[at k | at k + 1]`.
+    #[inline(always)]
+    fn fetch_at(&self, offset: u32) -> NeonVectorQ0_15Double {
         NeonVectorQ0_15Double {
-            v: unsafe {
-                vcombine_s16(
-                    vld1_s16(&jx0.get_unchecked(0).0),
-                    vld1_s16(&jx1.get_unchecked(0).0),
-                )
-            },
+            v: unsafe { vld1q_s16(self.cube.as_ptr().add(offset as usize).cast()) },
         }
+    }
+
+    #[inline(always)]
+    fn stride(&self) -> u32 {
+        k_inner_stride::<GRID_SIZE>() as u32
     }
 }
 
@@ -257,18 +265,21 @@ pub(crate) trait NeonMdInterpolationQ0_15<const BINS: usize, U: AsPrimitive<usiz
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<i16>; BINS],
+        lut: &[PackedWeightQ0_15; BINS],
     ) -> NeonVectorQ0_15;
 }
 
+/// Interpolates both K planes of a 4D LUT at once.
+///
+/// `table` is LUT in the K-inner layout, see [crate::conversions::interpolator::collect_k_inner],
+/// starting at the K node; returns results at `k` and `k + 1`.
 pub(crate) trait NeonMdInterpolationQ0_15Double<const BINS: usize, U: AsPrimitive<usize>> {
     fn inter3_neon(
-        table0: &[NeonAlignedI16x4],
-        table1: &[NeonAlignedI16x4],
+        table: &[NeonAlignedI16x4],
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<i16>; BINS],
+        lut: &[PackedWeightQ0_15; BINS],
     ) -> (NeonVectorQ0_15, NeonVectorQ0_15);
 }
 
@@ -280,52 +291,24 @@ impl<const GRID_SIZE: usize> TetrahedralNeonQ0_15<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<i16>; BINS],
+        lut: &[PackedWeightQ0_15; BINS],
         r: impl Fetcher<NeonVectorQ0_15>,
     ) -> NeonVectorQ0_15 {
-        let (x, y, z, x_n, y_n, z_n, rx, ry, rz) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, rx, ry, rz) = load_packed_weights(lut, in_r, in_g, in_b);
 
-        let c0 = r.fetch(x, y, z);
+        let (base, ox, oy, oz) = scale_offsets(r.stride(), tetra_offsets::<GRID_SIZE>(x, y, z));
+        let (w_max, w_mid, w_min, o_max, o_min) = tetra_sort_i16(rx, ry, rz, ox, oy, oz);
 
-        let c2;
-        let c1;
-        let c3;
-        if rx >= ry {
-            if ry >= rz {
-                //rx >= ry && ry >= rz
-                c1 = r.fetch(x_n, y, z) - c0;
-                c2 = r.fetch(x_n, y_n, z) - r.fetch(x_n, y, z);
-                c3 = r.fetch(x_n, y_n, z_n) - r.fetch(x_n, y_n, z);
-            } else if rx >= rz {
-                //rx >= rz && rz >= ry
-                c1 = r.fetch(x_n, y, z) - c0;
-                c2 = r.fetch(x_n, y_n, z_n) - r.fetch(x_n, y, z_n);
-                c3 = r.fetch(x_n, y, z_n) - r.fetch(x_n, y, z);
-            } else {
-                //rz > rx && rx >= ry
-                c1 = r.fetch(x_n, y, z_n) - r.fetch(x, y, z_n);
-                c2 = r.fetch(x_n, y_n, z_n) - r.fetch(x_n, y, z_n);
-                c3 = r.fetch(x, y, z_n) - c0;
-            }
-        } else if rx >= rz {
-            //ry > rx && rx >= rz
-            c1 = r.fetch(x_n, y_n, z) - r.fetch(x, y_n, z);
-            c2 = r.fetch(x, y_n, z) - c0;
-            c3 = r.fetch(x_n, y_n, z_n) - r.fetch(x_n, y_n, z);
-        } else if ry >= rz {
-            //ry >= rz && rz > rx
-            c1 = r.fetch(x_n, y_n, z_n) - r.fetch(x, y_n, z_n);
-            c2 = r.fetch(x, y_n, z) - c0;
-            c3 = r.fetch(x, y_n, z_n) - r.fetch(x, y_n, z);
-        } else {
-            //rz > ry && ry > rx
-            c1 = r.fetch(x_n, y_n, z_n) - r.fetch(x, y_n, z_n);
-            c2 = r.fetch(x, y_n, z_n) - r.fetch(x, y, z_n);
-            c3 = r.fetch(x, y, z_n) - c0;
-        }
-        let s0 = c0.mla(c1, NeonVectorQ0_15::from(rx));
-        let s1 = s0.mla(c2, NeonVectorQ0_15::from(ry));
-        s1.mla(c3, NeonVectorQ0_15::from(rz))
+        // Walk the tetrahedron along axes ordered by descending weight;
+        // the four vertices are picked with selects instead of branching.
+        let c0 = r.fetch_at(base);
+        let ca = r.fetch_at(base + o_max);
+        let cb = r.fetch_at(base + (ox + oy + oz) - o_min);
+        let c7 = r.fetch_at(base + (ox + oy + oz));
+
+        let s0 = c0.mla(ca - c0, NeonVectorQ0_15::from(w_max));
+        let s1 = s0.mla(cb - ca, NeonVectorQ0_15::from(w_mid));
+        s1.mla(c7 - cb, NeonVectorQ0_15::from(w_min))
     }
 }
 
@@ -337,52 +320,24 @@ impl<const GRID_SIZE: usize> TetrahedralNeonQ0_15Double<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<i16>; BINS],
+        lut: &[PackedWeightQ0_15; BINS],
         r: impl Fetcher<NeonVectorQ0_15Double>,
     ) -> (NeonVectorQ0_15, NeonVectorQ0_15) {
-        let (x, y, z, x_n, y_n, z_n, rx, ry, rz) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, rx, ry, rz) = load_packed_weights(lut, in_r, in_g, in_b);
 
-        let c0 = r.fetch(x, y, z);
+        let (base, ox, oy, oz) = scale_offsets(r.stride(), tetra_offsets::<GRID_SIZE>(x, y, z));
+        let (w_max, w_mid, w_min, o_max, o_min) = tetra_sort_i16(rx, ry, rz, ox, oy, oz);
 
-        let c2;
-        let c1;
-        let c3;
-        if rx >= ry {
-            if ry >= rz {
-                //rx >= ry && ry >= rz
-                c1 = r.fetch(x_n, y, z) - c0;
-                c2 = r.fetch(x_n, y_n, z) - r.fetch(x_n, y, z);
-                c3 = r.fetch(x_n, y_n, z_n) - r.fetch(x_n, y_n, z);
-            } else if rx >= rz {
-                //rx >= rz && rz >= ry
-                c1 = r.fetch(x_n, y, z) - c0;
-                c2 = r.fetch(x_n, y_n, z_n) - r.fetch(x_n, y, z_n);
-                c3 = r.fetch(x_n, y, z_n) - r.fetch(x_n, y, z);
-            } else {
-                //rz > rx && rx >= ry
-                c1 = r.fetch(x_n, y, z_n) - r.fetch(x, y, z_n);
-                c2 = r.fetch(x_n, y_n, z_n) - r.fetch(x_n, y, z_n);
-                c3 = r.fetch(x, y, z_n) - c0;
-            }
-        } else if rx >= rz {
-            //ry > rx && rx >= rz
-            c1 = r.fetch(x_n, y_n, z) - r.fetch(x, y_n, z);
-            c2 = r.fetch(x, y_n, z) - c0;
-            c3 = r.fetch(x_n, y_n, z_n) - r.fetch(x_n, y_n, z);
-        } else if ry >= rz {
-            //ry >= rz && rz > rx
-            c1 = r.fetch(x_n, y_n, z_n) - r.fetch(x, y_n, z_n);
-            c2 = r.fetch(x, y_n, z) - c0;
-            c3 = r.fetch(x, y_n, z_n) - r.fetch(x, y_n, z);
-        } else {
-            //rz > ry && ry > rx
-            c1 = r.fetch(x_n, y_n, z_n) - r.fetch(x, y_n, z_n);
-            c2 = r.fetch(x, y_n, z_n) - r.fetch(x, y, z_n);
-            c3 = r.fetch(x, y, z_n) - c0;
-        }
-        let s0 = c0.mla(c1, NeonVectorQ0_15::from(rx));
-        let s1 = s0.mla(c2, NeonVectorQ0_15::from(ry));
-        s1.mla(c3, NeonVectorQ0_15::from(rz)).split()
+        // Walk the tetrahedron along axes ordered by descending weight;
+        // the four vertices are picked with selects instead of branching.
+        let c0 = r.fetch_at(base);
+        let ca = r.fetch_at(base + o_max);
+        let cb = r.fetch_at(base + (ox + oy + oz) - o_min);
+        let c7 = r.fetch_at(base + (ox + oy + oz));
+
+        let s0 = c0.mla(ca - c0, NeonVectorQ0_15::from(w_max));
+        let s1 = s0.mla(cb - ca, NeonVectorQ0_15::from(w_mid));
+        s1.mla(c7 - cb, NeonVectorQ0_15::from(w_min)).split()
     }
 }
 
@@ -397,7 +352,7 @@ macro_rules! define_md_inter_neon {
                 in_r: U,
                 in_g: U,
                 in_b: U,
-                lut: &[BarycentricWeight<i16>; BINS],
+                lut: &[PackedWeightQ0_15; BINS],
             ) -> NeonVectorQ0_15 {
                 unsafe {
                     Self::interpolate(
@@ -420,12 +375,11 @@ macro_rules! define_md_inter_neon_d {
         {
             #[inline(always)]
             fn inter3_neon(
-                table0: &[NeonAlignedI16x4],
-                table1: &[NeonAlignedI16x4],
+                table: &[NeonAlignedI16x4],
                 in_r: U,
                 in_g: U,
                 in_b: U,
-                lut: &[BarycentricWeight<i16>; BINS],
+                lut: &[PackedWeightQ0_15; BINS],
             ) -> (NeonVectorQ0_15, NeonVectorQ0_15) {
                 unsafe {
                     Self::interpolate(
@@ -433,10 +387,7 @@ macro_rules! define_md_inter_neon_d {
                         in_g,
                         in_b,
                         lut,
-                        TetrahedralNeonQ0_15FetchVectorDouble::<GRID_SIZE> {
-                            cube0: table0,
-                            cube1: table1,
-                        },
+                        TetrahedralNeonQ0_15FetchVectorDouble::<GRID_SIZE> { cube: table },
                     )
                 }
             }
@@ -467,69 +418,29 @@ impl<const GRID_SIZE: usize> PyramidalNeonQ0_15<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<i16>; BINS],
+        lut: &[PackedWeightQ0_15; BINS],
         r: impl Fetcher<NeonVectorQ0_15>,
     ) -> NeonVectorQ0_15 {
-        let (x, y, z, x_n, y_n, z_n, dr, dg, db) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, dr, dg, db) = load_packed_weights(lut, in_r, in_g, in_b);
 
-        let c0 = r.fetch(x, y, z);
+        let (base, ox, oy, oz) = scale_offsets(r.stride(), clamped_offsets::<GRID_SIZE>(x, y, z));
+        let (w_m, w_p, w_q, o_p, o_q) = pyramid_select(dr, dg, db, ox, oy, oz);
 
-        let w0 = NeonVectorQ0_15::from(db);
-        let w1 = NeonVectorQ0_15::from(dr);
-        let w2 = NeonVectorQ0_15::from(dg);
+        // The base of the pyramid is always the face of the two selected axes at the cell origin,
+        // the apex is the far corner; vertices are picked with selects instead of branching.
+        let c0 = r.fetch_at(base);
+        let cp = r.fetch_at(base + o_p);
+        let cq = r.fetch_at(base + o_q);
+        let cpq = r.fetch_at(base + o_p + o_q);
+        let c7 = r.fetch_at(base + (ox + oy + oz));
 
-        if dr > db && dg > db {
-            let x0 = r.fetch(x_n, y_n, z_n);
-            let x1 = r.fetch(x_n, y_n, z);
-            let x2 = r.fetch(x_n, y, z);
-            let x3 = r.fetch(x, y_n, z);
-
-            let w3 = w1 * w2;
-
-            let c1 = x0 - x1;
-            let c2 = x2 - c0;
-            let c3 = x3 - c0;
-            let c4 = c0 - x3 - x2 + x1;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            s2.mla(c4, w3)
-        } else if db > dr && dg > dr {
-            let x0 = r.fetch(x, y, z_n);
-            let x1 = r.fetch(x_n, y_n, z_n);
-            let x2 = r.fetch(x, y_n, z_n);
-            let x3 = r.fetch(x, y_n, z);
-
-            let w3 = w2 * w0;
-
-            let c1 = x0 - c0;
-            let c2 = x1 - x2;
-            let c3 = x3 - c0;
-            let c4 = c0 - x3 - x0 + x2;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            s2.mla(c4, w3)
-        } else {
-            let x0 = r.fetch(x, y, z_n);
-            let x1 = r.fetch(x_n, y, z);
-            let x2 = r.fetch(x_n, y, z_n);
-            let x3 = r.fetch(x_n, y_n, z_n);
-
-            let w3 = w0 * w1;
-
-            let c1 = x0 - c0;
-            let c2 = x1 - c0;
-            let c3 = x3 - x2;
-            let c4 = c0 - x1 - x0 + x2;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            s2.mla(c4, w3)
-        }
+        let s0 = c0.mla(c7 - cpq, NeonVectorQ0_15::from(w_m));
+        let s1 = s0.mla(cp - c0, NeonVectorQ0_15::from(w_p));
+        let s2 = s1.mla(cq - c0, NeonVectorQ0_15::from(w_q));
+        s2.mla(
+            c0 - cq - cp + cpq,
+            NeonVectorQ0_15::from(w_p) * NeonVectorQ0_15::from(w_q),
+        )
     }
 }
 
@@ -541,66 +452,30 @@ impl<const GRID_SIZE: usize> PyramidalNeonQ0_15Double<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<i16>; BINS],
+        lut: &[PackedWeightQ0_15; BINS],
         r: impl Fetcher<NeonVectorQ0_15Double>,
     ) -> (NeonVectorQ0_15, NeonVectorQ0_15) {
-        let (x, y, z, x_n, y_n, z_n, dr, dg, db) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, dr, dg, db) = load_packed_weights(lut, in_r, in_g, in_b);
 
-        let c0 = r.fetch(x, y, z);
+        let (base, ox, oy, oz) = scale_offsets(r.stride(), clamped_offsets::<GRID_SIZE>(x, y, z));
+        let (w_m, w_p, w_q, o_p, o_q) = pyramid_select(dr, dg, db, ox, oy, oz);
 
-        let w0 = NeonVectorQ0_15::from(db);
-        let w1 = NeonVectorQ0_15::from(dr);
-        let w2 = NeonVectorQ0_15::from(dg);
+        // The base of the pyramid is always the face of the two selected axes at the cell origin,
+        // the apex is the far corner; vertices are picked with selects instead of branching.
+        let c0 = r.fetch_at(base);
+        let cp = r.fetch_at(base + o_p);
+        let cq = r.fetch_at(base + o_q);
+        let cpq = r.fetch_at(base + o_p + o_q);
+        let c7 = r.fetch_at(base + (ox + oy + oz));
 
-        if dr > db && dg > db {
-            let w3 = NeonVectorQ0_15::from(dr) * NeonVectorQ0_15::from(dg);
-            let x0 = r.fetch(x_n, y_n, z_n);
-            let x1 = r.fetch(x_n, y_n, z);
-            let x2 = r.fetch(x_n, y, z);
-            let x3 = r.fetch(x, y_n, z);
-
-            let c1 = x0 - x1;
-            let c2 = x2 - c0;
-            let c3 = x3 - c0;
-            let c4 = c0 - x3 - x2 + x1;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            s2.mla(c4, w3).split()
-        } else if db > dr && dg > dr {
-            let w3 = NeonVectorQ0_15::from(dg) * NeonVectorQ0_15::from(db);
-            let x0 = r.fetch(x, y, z_n);
-            let x1 = r.fetch(x_n, y_n, z_n);
-            let x2 = r.fetch(x, y_n, z_n);
-            let x3 = r.fetch(x, y_n, z);
-
-            let c1 = x0 - c0;
-            let c2 = x1 - x2;
-            let c3 = x3 - c0;
-            let c4 = c0 - x3 - x0 + x2;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            s2.mla(c4, w3).split()
-        } else {
-            let w3 = NeonVectorQ0_15::from(db) * NeonVectorQ0_15::from(dr);
-            let x0 = r.fetch(x, y, z_n);
-            let x1 = r.fetch(x_n, y, z);
-            let x2 = r.fetch(x_n, y, z_n);
-            let x3 = r.fetch(x_n, y_n, z_n);
-
-            let c1 = x0 - c0;
-            let c2 = x1 - c0;
-            let c3 = x3 - x2;
-            let c4 = c0 - x1 - x0 + x2;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            s2.mla(c4, w3).split()
-        }
+        let s0 = c0.mla(c7 - cpq, NeonVectorQ0_15::from(w_m));
+        let s1 = s0.mla(cp - c0, NeonVectorQ0_15::from(w_p));
+        let s2 = s1.mla(cq - c0, NeonVectorQ0_15::from(w_q));
+        s2.mla(
+            c0 - cq - cp + cpq,
+            NeonVectorQ0_15::from(w_p) * NeonVectorQ0_15::from(w_q),
+        )
+        .split()
     }
 }
 
@@ -612,58 +487,34 @@ impl<const GRID_SIZE: usize> PrismaticNeonQ0_15<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<i16>; BINS],
+        lut: &[PackedWeightQ0_15; BINS],
         r: impl Fetcher<NeonVectorQ0_15>,
     ) -> NeonVectorQ0_15 {
-        let (x, y, z, x_n, y_n, z_n, dr, dg, db) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, dr, dg, db) = load_packed_weights(lut, in_r, in_g, in_b);
 
-        let c0 = r.fetch(x, y, z);
+        let (base, ox, oy, oz) = scale_offsets(r.stride(), tetra_offsets::<GRID_SIZE>(x, y, z));
+        let (w_hi, w_lo, o_hi) = prism_select(dr, db, ox, oz);
 
-        let w0 = NeonVectorQ0_15::from(db);
-        let w1 = NeonVectorQ0_15::from(dr);
-        let w2 = NeonVectorQ0_15::from(dg);
+        // The prism is walked first along the greater of red and blue, then along the other;
+        // vertices are picked with selects instead of branching.
+        let c0 = r.fetch_at(base);
+        let ch = r.fetch_at(base + o_hi);
+        let c5 = r.fetch_at(base + (ox + oz));
+        let cg = r.fetch_at(base + oy);
+        let chg = r.fetch_at(base + o_hi + oy);
+        let c7 = r.fetch_at(base + (ox + oy + oz));
 
-        if db > dr {
-            let w3 = w2 * w0;
-            let w4 = w1 * w2;
-            let x0 = r.fetch(x, y, z_n);
-            let x1 = r.fetch(x_n, y, z_n);
-            let x2 = r.fetch(x, y_n, z);
-            let x3 = r.fetch(x, y_n, z_n);
-            let x4 = r.fetch(x_n, y_n, z_n);
-
-            let c1 = x0 - c0;
-            let c2 = x1 - x0;
-            let c3 = x2 - c0;
-            let c4 = c0 - x2 - x0 + x3;
-            let c5 = x0 - x3 - x1 + x4;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            let s3 = s2.mla(c4, w3);
-            s3.mla(c5, w4)
-        } else {
-            let w3 = w2 * w0;
-            let w4 = w1 * w2;
-            let x0 = r.fetch(x_n, y, z);
-            let x1 = r.fetch(x_n, y, z_n);
-            let x2 = r.fetch(x, y_n, z);
-            let x3 = r.fetch(x_n, y_n, z);
-            let x4 = r.fetch(x_n, y_n, z_n);
-
-            let c1 = x1 - x0;
-            let c2 = x0 - c0;
-            let c3 = x2 - c0;
-            let c4 = x0 - x3 - x1 + x4;
-            let c5 = c0 - x2 - x0 + x3;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            let s3 = s2.mla(c4, w3);
-            s3.mla(c5, w4)
-        }
+        let s0 = c0.mla(ch - c0, NeonVectorQ0_15::from(w_hi));
+        let s1 = s0.mla(c5 - ch, NeonVectorQ0_15::from(w_lo));
+        let s2 = s1.mla(cg - c0, NeonVectorQ0_15::from(dg));
+        let s3 = s2.mla(
+            c0 - cg - ch + chg,
+            NeonVectorQ0_15::from(dg) * NeonVectorQ0_15::from(w_hi),
+        );
+        s3.mla(
+            ch - chg - c5 + c7,
+            NeonVectorQ0_15::from(w_lo) * NeonVectorQ0_15::from(dg),
+        )
     }
 }
 
@@ -675,57 +526,106 @@ impl<const GRID_SIZE: usize> PrismaticNeonQ0_15Double<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<i16>; BINS],
+        lut: &[PackedWeightQ0_15; BINS],
         rv: impl Fetcher<NeonVectorQ0_15Double>,
     ) -> (NeonVectorQ0_15, NeonVectorQ0_15) {
-        let (x, y, z, x_n, y_n, z_n, dr, dg, db) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, dr, dg, db) = load_packed_weights(lut, in_r, in_g, in_b);
 
-        let c0 = rv.fetch(x, y, z);
+        let (base, ox, oy, oz) = scale_offsets(rv.stride(), tetra_offsets::<GRID_SIZE>(x, y, z));
+        let (w_hi, w_lo, o_hi) = prism_select(dr, db, ox, oz);
 
-        let w0 = NeonVectorQ0_15::from(db);
-        let w1 = NeonVectorQ0_15::from(dr);
-        let w2 = NeonVectorQ0_15::from(dg);
-        let w3 = NeonVectorQ0_15::from(dg) * NeonVectorQ0_15::from(db);
-        let w4 = NeonVectorQ0_15::from(dr) * NeonVectorQ0_15::from(dg);
+        // The prism is walked first along the greater of red and blue, then along the other;
+        // vertices are picked with selects instead of branching.
+        let c0 = rv.fetch_at(base);
+        let ch = rv.fetch_at(base + o_hi);
+        let c5 = rv.fetch_at(base + (ox + oz));
+        let cg = rv.fetch_at(base + oy);
+        let chg = rv.fetch_at(base + o_hi + oy);
+        let c7 = rv.fetch_at(base + (ox + oy + oz));
 
-        if db > dr {
-            let x0 = rv.fetch(x, y, z_n);
-            let x1 = rv.fetch(x_n, y, z_n);
-            let x2 = rv.fetch(x, y_n, z);
-            let x3 = rv.fetch(x, y_n, z_n);
-            let x4 = rv.fetch(x_n, y_n, z_n);
-
-            let c1 = x0 - c0;
-            let c2 = x1 - x0;
-            let c3 = x2 - c0;
-            let c4 = c0 - x2 - x0 + x3;
-            let c5 = x0 - x3 - x1 + x4;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            let s3 = s2.mla(c4, w3);
-            s3.mla(c5, w4).split()
-        } else {
-            let x0 = rv.fetch(x_n, y, z);
-            let x1 = rv.fetch(x_n, y, z_n);
-            let x2 = rv.fetch(x, y_n, z);
-            let x3 = rv.fetch(x_n, y_n, z);
-            let x4 = rv.fetch(x_n, y_n, z_n);
-
-            let c1 = x1 - x0;
-            let c2 = x0 - c0;
-            let c3 = x2 - c0;
-            let c4 = x0 - x3 - x1 + x4;
-            let c5 = c0 - x2 - x0 + x3;
-
-            let s0 = c0.mla(c1, w0);
-            let s1 = s0.mla(c2, w1);
-            let s2 = s1.mla(c3, w2);
-            let s3 = s2.mla(c4, w3);
-            s3.mla(c5, w4).split()
-        }
+        let s0 = c0.mla(ch - c0, NeonVectorQ0_15::from(w_hi));
+        let s1 = s0.mla(c5 - ch, NeonVectorQ0_15::from(w_lo));
+        let s2 = s1.mla(cg - c0, NeonVectorQ0_15::from(dg));
+        let s3 = s2.mla(
+            c0 - cg - ch + chg,
+            NeonVectorQ0_15::from(dg) * NeonVectorQ0_15::from(w_hi),
+        );
+        s3.mla(
+            ch - chg - c5 + c7,
+            NeonVectorQ0_15::from(w_lo) * NeonVectorQ0_15::from(dg),
+        )
+        .split()
     }
+}
+
+impl<const GRID_SIZE: usize> TetrahedralNeonQ0_15FetchVector<'_, GRID_SIZE> {
+    /// Loads grid node at `offset` together with its `z + 1` neighbour, which is adjacent in memory.
+    ///
+    /// LUT carries one padding entry so it is in bounds for the last node,
+    /// see [crate::conversions::interpolator::lut_edge_padding].
+    #[inline(always)]
+    fn fetch_z_pair(&self, offset: u32) -> int16x8_t {
+        unsafe { vld1q_s16(self.cube.as_ptr().add(offset as usize).cast()) }
+    }
+}
+
+/// `a + (b - a) * t` in Q0.15
+#[inline]
+#[target_feature(enable = "rdm")]
+fn lerp_q0_15(a: int16x8_t, b: int16x8_t, t: int16x8_t) -> int16x8_t {
+    vqrdmlahq_s16(a, vqsubq_s16(b, a), t)
+}
+
+/// Bilinear over x, y for nodes at `z` and `z + 1` at once, returns `[at z | at z + 1]`.
+#[inline]
+#[target_feature(enable = "rdm")]
+fn bilinear_z_pair<const GRID_SIZE: usize, const BINS: usize, U: AsPrimitive<usize>>(
+    in_r: U,
+    in_g: U,
+    in_b: U,
+    lut: &[PackedWeightQ0_15; BINS],
+    r: [TetrahedralNeonQ0_15FetchVector<'_, GRID_SIZE>; 1],
+) -> (int16x8_t, i16) {
+    let (v, w) = bilinear_z_pairs::<GRID_SIZE, BINS, U, 1>(in_r, in_g, in_b, lut, r);
+    (v[0], w)
+}
+
+#[inline]
+#[target_feature(enable = "rdm")]
+fn bilinear_z_pairs<
+    const GRID_SIZE: usize,
+    const BINS: usize,
+    U: AsPrimitive<usize>,
+    const N: usize,
+>(
+    in_r: U,
+    in_g: U,
+    in_b: U,
+    lut: &[PackedWeightQ0_15; BINS],
+    r: [TetrahedralNeonQ0_15FetchVector<'_, GRID_SIZE>; N],
+) -> ([int16x8_t; N], i16) {
+    let (x, y, z, _, _, _, dr, dg, db) = load_packed_weights(lut, in_r, in_g, in_b);
+    let g = GRID_SIZE as u32;
+    let bx = x as u32 * (g * g);
+    let bx_n = bx + g * g;
+    let by = y as u32 * g + z as u32;
+    let by_n = by + g;
+
+    let wx = vdupq_n_s16(dr);
+    let wy = vdupq_n_s16(dg);
+
+    let mut out = [vdupq_n_s16(0); N];
+    for (dst, r) in out.iter_mut().zip(r.iter()) {
+        let c00 = r.fetch_z_pair(bx + by);
+        let c10 = r.fetch_z_pair(bx_n + by);
+        let c01 = r.fetch_z_pair(bx + by_n);
+        let c11 = r.fetch_z_pair(bx_n + by_n);
+
+        let c0 = lerp_q0_15(c00, c10, wx);
+        let c1 = lerp_q0_15(c01, c11, wx);
+        *dst = lerp_q0_15(c0, c1, wy);
+    }
+    (out, db)
 }
 
 impl<const GRID_SIZE: usize> TrilinearNeonQ0_15Double<GRID_SIZE> {
@@ -735,39 +635,33 @@ impl<const GRID_SIZE: usize> TrilinearNeonQ0_15Double<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<i16>; BINS],
-        r: impl Fetcher<NeonVectorQ0_15Double>,
+        lut: &[PackedWeightQ0_15; BINS],
+        r: TetrahedralNeonQ0_15FetchVectorDouble<'_, GRID_SIZE>,
     ) -> (NeonVectorQ0_15, NeonVectorQ0_15) {
-        let (x, y, z, x_n, y_n, z_n, dr, dg, db) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, dr, dg, db) = load_packed_weights(lut, in_r, in_g, in_b);
+        let (n, ox, oy, oz) = scale_offsets(r.stride(), tetra_offsets::<GRID_SIZE>(x, y, z));
 
-        let w0 = NeonVectorQ0_15::from(dr);
-        let w1 = NeonVectorQ0_15::from(dg);
-        let w2 = NeonVectorQ0_15::from(db);
+        let wx = vdupq_n_s16(dr);
+        let wy = vdupq_n_s16(dg);
+        let wz = vdupq_n_s16(db);
 
-        let c000 = r.fetch(x, y, z);
-        let c100 = r.fetch(x_n, y, z);
-        let c010 = r.fetch(x, y_n, z);
-        let c110 = r.fetch(x_n, y_n, z);
-        let c001 = r.fetch(x, y, z_n);
-        let c101 = r.fetch(x_n, y, z_n);
-        let c011 = r.fetch(x, y_n, z_n);
-        let c111 = r.fetch(x_n, y_n, z_n);
+        // every load carries both K planes of a node
+        let c00 = lerp_q0_15(r.fetch_at(n).v, r.fetch_at(n + ox).v, wx);
+        let c10 = lerp_q0_15(r.fetch_at(n + oy).v, r.fetch_at(n + ox + oy).v, wx);
+        let c01 = lerp_q0_15(r.fetch_at(n + oz).v, r.fetch_at(n + ox + oz).v, wx);
+        let c11 = lerp_q0_15(
+            r.fetch_at(n + oy + oz).v,
+            r.fetch_at(n + ox + oy + oz).v,
+            wx,
+        );
 
-        let dx = NeonVectorQ0_15Double::from(dr);
+        let c0 = lerp_q0_15(c00, c10, wy);
+        let c1 = lerp_q0_15(c01, c11, wy);
 
-        let c00 = c000.neg_mla(c000, dx).mla(c100, w0);
-        let c10 = c010.neg_mla(c010, dx).mla(c110, w0);
-        let c01 = c001.neg_mla(c001, dx).mla(c101, w0);
-        let c11 = c011.neg_mla(c011, dx).mla(c111, w0);
-
-        let dy = NeonVectorQ0_15Double::from(dg);
-
-        let c0 = c00.neg_mla(c00, dy).mla(c10, w1);
-        let c1 = c01.neg_mla(c01, dy).mla(c11, w1);
-
-        let dz = NeonVectorQ0_15Double::from(db);
-
-        c0.neg_mla(c0, dz).mla(c1, w2).split()
+        NeonVectorQ0_15Double {
+            v: lerp_q0_15(c0, c1, wz),
+        }
+        .split()
     }
 }
 
@@ -778,38 +672,14 @@ impl<const GRID_SIZE: usize> TrilinearNeonQ0_15<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<i16>; BINS],
-        r: impl Fetcher<NeonVectorQ0_15>,
+        lut: &[PackedWeightQ0_15; BINS],
+        r: TetrahedralNeonQ0_15FetchVector<'_, GRID_SIZE>,
     ) -> NeonVectorQ0_15 {
-        let (x, y, z, x_n, y_n, z_n, dr, dg, db) = load_bary_weights(lut, in_r, in_g, in_b);
-
-        let w0 = NeonVectorQ0_15::from(dr);
-        let w1 = NeonVectorQ0_15::from(dg);
-        let w2 = NeonVectorQ0_15::from(db);
-
-        let c000 = r.fetch(x, y, z);
-        let c100 = r.fetch(x_n, y, z);
-        let c010 = r.fetch(x, y_n, z);
-        let c110 = r.fetch(x_n, y_n, z);
-        let c001 = r.fetch(x, y, z_n);
-        let c101 = r.fetch(x_n, y, z_n);
-        let c011 = r.fetch(x, y_n, z_n);
-        let c111 = r.fetch(x_n, y_n, z_n);
-
-        let dx = NeonVectorQ0_15::from(dr);
-
-        let c00 = c000.neg_mla(c000, dx).mla(c100, w0);
-        let c10 = c010.neg_mla(c010, dx).mla(c110, w0);
-        let c01 = c001.neg_mla(c001, dx).mla(c101, w0);
-        let c11 = c011.neg_mla(c011, dx).mla(c111, w0);
-
-        let dy = NeonVectorQ0_15::from(dg);
-
-        let c0 = c00.neg_mla(c00, dy).mla(c10, w1);
-        let c1 = c01.neg_mla(c01, dy).mla(c11, w1);
-
-        let dz = NeonVectorQ0_15::from(db);
-
-        c0.neg_mla(c0, dz).mla(c1, w2)
+        let (v, db) = bilinear_z_pair::<GRID_SIZE, BINS, U>(in_r, in_g, in_b, lut, [r]);
+        let lo = vget_low_s16(v);
+        let hi = vget_high_s16(v);
+        NeonVectorQ0_15 {
+            v: vqrdmlah_s16(lo, vqsub_s16(hi, lo), vdup_n_s16(db)),
+        }
     }
 }

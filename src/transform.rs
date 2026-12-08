@@ -2086,16 +2086,191 @@ mod tests {
     }
 
     #[cfg(feature = "lut")]
+    fn abstract_xyz_test_profiles(
+        input_curve: &[u16],
+        pcs: DataColorSpace,
+    ) -> (ColorProfile, ColorProfile) {
+        let mut clut = Vec::new();
+        for x in 0..2 {
+            for y in 0..2 {
+                for z in 0..2 {
+                    clut.extend([x * 65535, y * 65535, z * 65535]);
+                }
+            }
+        }
+        let lut = LutDataType {
+            num_input_channels: 3,
+            num_output_channels: 3,
+            num_clut_grid_points: 2,
+            matrix: Matrix3d {
+                v: [[1.0, 0.5, 0.0], [0.0, 2.0, 0.0], [0.0, -0.5, 1.0]],
+            },
+            num_input_table_entries: input_curve.len() as u16,
+            num_output_table_entries: 3,
+            input_table: LutStore::Store16(input_curve.repeat(3)),
+            clut_table: LutStore::Store16(clut),
+            output_table: LutStore::Store16(vec![0, 32768, 65535].repeat(3)),
+            lut_type: LutType::Lut16,
+        };
+        let source = ColorProfile {
+            profile_class: ProfileClass::Abstract,
+            color_space: DataColorSpace::Xyz,
+            pcs,
+            lut_a_to_b_perceptual: Some(LutWarehouse::Lut(lut.clone())),
+            ..ColorProfile::default()
+        };
+        let dest = ColorProfile {
+            color_space: DataColorSpace::Rgb,
+            pcs,
+            lut_b_to_a_perceptual: Some(LutWarehouse::Lut(LutDataType {
+                matrix: Matrix3d::IDENTITY,
+                num_input_table_entries: 3,
+                input_table: LutStore::Store16(vec![0, 32768, 65535].repeat(3)),
+                ..lut
+            })),
+            ..ColorProfile::default()
+        };
+        (
+            ColorProfile::new_from_slice(&source.encode().unwrap()).unwrap(),
+            ColorProfile::new_from_slice(&dest.encode().unwrap()).unwrap(),
+        )
+    }
+
+    #[cfg(feature = "lut")]
+    #[test]
+    fn abstract_xyz_matrix_precedes_input_curves() {
+        for pcs in [DataColorSpace::Xyz, DataColorSpace::Lab] {
+            let (source, dest) = abstract_xyz_test_profiles(&[0, 16384, 65535], pcs);
+            #[cfg(feature = "any_to_any")]
+            assert!(
+                !source
+                    .lut_a_to_b_perceptual
+                    .as_ref()
+                    .unwrap()
+                    .is_katana_required()
+            );
+            let transform = source
+                .create_transform_f32(Layout::Rgb, &dest, Layout::Rgb, TransformOptions::default())
+                .unwrap();
+            let input = [0.125, 0.25, 0.375, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0];
+            let mut output = [0.0; 9];
+            transform.transform(&input, &mut output).unwrap();
+            // The first matrix result is [0.25, 0.5, 0.25]. The other samples require clamping.
+            let expected = [0.125, 0.25, 0.125, 0.25, 1.0, 0.0, 1.0, 1.0, 0.0];
+            for (actual, expected) in output.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 0.005, "{pcs:?}: {output:?}");
+            }
+        }
+
+        for (class, color_space) in [
+            (ProfileClass::DisplayDevice, DataColorSpace::Rgb),
+            (ProfileClass::InputDevice, DataColorSpace::Xyz),
+            (ProfileClass::Abstract, DataColorSpace::Lab),
+        ] {
+            let (mut source, dest) =
+                abstract_xyz_test_profiles(&[0, 16384, 65535], DataColorSpace::Xyz);
+            source.profile_class = class;
+            source.color_space = color_space;
+            let transform = source
+                .create_transform_f32(Layout::Rgb, &dest, Layout::Rgb, TransformOptions::default())
+                .unwrap();
+            let mut output = [0.0; 3];
+            transform
+                .transform(&[0.125, 0.25, 0.375], &mut output)
+                .unwrap();
+            for (actual, expected) in output.into_iter().zip([0.0625, 0.125, 0.1875]) {
+                assert!(
+                    (actual - expected).abs() < 0.005,
+                    "{class:?}, {color_space:?}: {output:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "any_to_any")]
+    #[test]
+    fn abstract_xyz_matrix_in_katana_fallback() {
+        for pcs in [DataColorSpace::Xyz, DataColorSpace::Lab] {
+            let (source, dest) = abstract_xyz_test_profiles(&[0, 65535, 0], pcs);
+            assert!(
+                source
+                    .lut_a_to_b_perceptual
+                    .as_ref()
+                    .unwrap()
+                    .is_katana_required()
+            );
+            let transform = source
+                .create_transform_f32(Layout::Rgb, &dest, Layout::Rgb, TransformOptions::default())
+                .unwrap();
+            let mut output = [0.0; 3];
+            transform
+                .transform(&[0.125, 0.25, 0.375], &mut output)
+                .unwrap();
+            for (actual, expected) in output.into_iter().zip([0.5, 1.0, 0.5]) {
+                assert!((actual - expected).abs() < 1e-4, "{pcs:?}: {output:?}");
+            }
+            let transform = source
+                .create_transform_16bit(
+                    Layout::Rgb,
+                    &dest,
+                    Layout::Rgb,
+                    TransformOptions::default(),
+                )
+                .unwrap();
+            let mut output = [0u16; 3];
+            transform
+                .transform(&[8192, 16384, 24576], &mut output)
+                .unwrap();
+            for (actual, expected) in output.into_iter().zip([32768, 65535, 32768]) {
+                assert!((actual as i32 - expected).abs() <= 4, "{pcs:?}: {output:?}");
+            }
+        }
+    }
+
+    #[cfg(feature = "any_to_any")]
+    #[test]
+    fn abstract_xyz_matrix_in_generic_pipeline() {
+        let (source, mut dest) =
+            abstract_xyz_test_profiles(&[0, 16384, 65535], DataColorSpace::Xyz);
+        let Some(LutWarehouse::Lut(lut)) = &mut dest.lut_b_to_a_perceptual else {
+            unreachable!();
+        };
+        let LutStore::Store16(clut) = &lut.clut_table else {
+            unreachable!();
+        };
+        lut.clut_table = LutStore::Store16(
+            clut.chunks_exact(3)
+                .flat_map(|point| [point[0], point[1], point[2], 0])
+                .collect(),
+        );
+        lut.num_output_channels = 4;
+        lut.output_table = LutStore::Store16(vec![0, 32768, 65535].repeat(4));
+        dest.color_space = DataColorSpace::Cmyk;
+        let dest = ColorProfile::new_from_slice(&dest.encode().unwrap()).unwrap();
+        let transform = source
+            .create_transform_f32(
+                Layout::Rgb,
+                &dest,
+                Layout::Rgba,
+                TransformOptions::default(),
+            )
+            .unwrap();
+        let mut output = [0.0; 4];
+        transform
+            .transform(&[0.125, 0.25, 0.375], &mut output)
+            .unwrap();
+        for (actual, expected) in output.into_iter().zip([0.125, 0.25, 0.125, 0.0]) {
+            assert!((actual - expected).abs() < 1e-4, "{output:?}");
+        }
+    }
+
+    #[cfg(feature = "lut")]
     #[test]
     fn test_xyz_lut_mft2_matrix_end_to_end() {
         use crate::profile::{LutDataType, LutStore, LutType};
 
         let matrix = Matrix3d {
-            v: [
-                [1.2, -0.2, 0.1],
-                [-0.1, 1.1, 0.2],
-                [0.05, -0.15, 1.05],
-            ],
+            v: [[1.2, -0.2, 0.1], [-0.1, 1.1, 0.2], [0.05, -0.15, 1.05]],
         };
         let input_table = LutStore::Store16(vec![0, 65535, 0, 65535, 0, 65535]);
         let output_table = LutStore::Store16(vec![0, 65535, 0, 65535, 0, 65535]);
@@ -2138,7 +2313,12 @@ mod tests {
 
         let srgb = ColorProfile::new_srgb();
         let transform = srgb
-            .create_transform_f32(Layout::Rgb, &decoded, Layout::Rgb, TransformOptions::default())
+            .create_transform_f32(
+                Layout::Rgb,
+                &decoded,
+                Layout::Rgb,
+                TransformOptions::default(),
+            )
             .unwrap();
 
         let src = [
@@ -2171,19 +2351,36 @@ mod tests {
         assert!((dst[8] - 0.3822).abs() < 0.005, "White B: {}", dst[8]);
 
         // Also test user's real calibrated DisplayCAL profile from disk if present
-        let test_profile_path = std::path::Path::new("HDR_QHD_#1_2026-11-06_22-17_100cdm2_0.3127x 0.329y_2.2_M-S_XYZLUT+MTX.icm");
+        let test_profile_path = std::path::Path::new(
+            "HDR_QHD_#1_2026-11-06_22-17_100cdm2_0.3127x 0.329y_2.2_M-S_XYZLUT+MTX.icm",
+        );
         if test_profile_path.exists() {
             let bytes = std::fs::read(test_profile_path).unwrap();
             let cal_profile = ColorProfile::new_from_slice(&bytes).unwrap();
             assert!(cal_profile.has_pcs_to_device_lut());
             let cal_transform = srgb
-                .create_transform_f32(Layout::Rgb, &cal_profile, Layout::Rgb, TransformOptions::default())
+                .create_transform_f32(
+                    Layout::Rgb,
+                    &cal_profile,
+                    Layout::Rgb,
+                    TransformOptions::default(),
+                )
                 .unwrap();
             let mut cal_dst = [0.0f32; 9];
             cal_transform.transform(&src, &mut cal_dst).unwrap();
             for (i, val) in cal_dst.iter().enumerate() {
-                assert!(val.is_finite(), "Color component {} was not finite: {}", i, val);
-                assert!(*val >= 0.0 && *val <= 1.05, "Color component {} out of range: {}", i, val);
+                assert!(
+                    val.is_finite(),
+                    "Color component {} was not finite: {}",
+                    i,
+                    val
+                );
+                assert!(
+                    *val >= 0.0 && *val <= 1.05,
+                    "Color component {} out of range: {}",
+                    i,
+                    val
+                );
             }
         }
     }

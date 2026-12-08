@@ -30,10 +30,10 @@
 #[cfg(feature = "any_to_any")]
 use crate::conversions::katana::{KatanaFinalStage, KatanaInitialStage};
 use crate::err::{MalformedSize, try_vec};
+use crate::matrix::{Matrix3f, Vector3f};
 use crate::profile::LutDataType;
 use crate::safe_math::{SafeMul, SafePowi};
 use crate::trc::lut_interp_linear_float;
-use crate::matrix::{Matrix3f, Vector3f};
 use crate::*;
 #[cfg(feature = "any_to_any")]
 use num_traits::AsPrimitive;
@@ -67,7 +67,7 @@ struct KatanaLut3x3<T: Copy + Default> {
 fn make_lut_3x3(
     lut: &LutDataType,
     options: TransformOptions,
-    pcs: DataColorSpace,
+    input_color_space: DataColorSpace,
     is_input_pcs: bool,
 ) -> Result<Lut3x3, CmsError> {
     let clut_length: usize = (lut.num_clut_grid_points as usize)
@@ -117,7 +117,9 @@ fn make_lut_3x3(
         .to_vec();
 
     let matrix_f = lut.matrix.to_f32();
-    let has_matrix = is_input_pcs && lut.matrix != Matrix3d::IDENTITY && pcs == DataColorSpace::Xyz;
+    let has_matrix = is_input_pcs
+        && lut.matrix != Matrix3d::IDENTITY
+        && input_color_space == DataColorSpace::Xyz;
 
     let transform = Lut3x3 {
         matrix: matrix_f,
@@ -135,10 +137,10 @@ fn make_lut_3x3(
 pub(crate) fn stage_lut_3x3(
     lut: &LutDataType,
     options: TransformOptions,
-    pcs: DataColorSpace,
+    input_color_space: DataColorSpace,
     is_input_pcs: bool,
 ) -> Result<Box<dyn Stage>, CmsError> {
-    let transform = make_lut_3x3(lut, options, pcs, is_input_pcs)?;
+    let transform = make_lut_3x3(lut, options, input_color_space, is_input_pcs)?;
     Ok(Box::new(transform))
 }
 
@@ -146,7 +148,7 @@ pub(crate) fn create_lut3x3(
     lut: &LutDataType,
     src: &[f32],
     options: TransformOptions,
-    pcs: DataColorSpace,
+    input_color_space: DataColorSpace,
     is_input_pcs: bool,
 ) -> Result<Vec<f32>, CmsError> {
     if lut.num_input_channels != 3 || lut.num_output_channels != 3 {
@@ -155,7 +157,7 @@ pub(crate) fn create_lut3x3(
 
     let mut dest = try_vec![0.; src.len()];
 
-    let lut_stage = stage_lut_3x3(lut, options, pcs, is_input_pcs)?;
+    let lut_stage = stage_lut_3x3(lut, options, input_color_space, is_input_pcs)?;
     lut_stage.transform(src, &mut dest)?;
     Ok(dest)
 }
@@ -166,13 +168,17 @@ pub(crate) fn katana_input_stage_lut_3x3<
 >(
     lut: &LutDataType,
     options: TransformOptions,
-    pcs: DataColorSpace,
+    input_color_space: DataColorSpace,
+    is_input_pcs: bool,
     bit_depth: usize,
 ) -> Result<Box<dyn KatanaInitialStage<f32, T> + Send + Sync>, CmsError>
 where
     f32: AsPrimitive<T>,
 {
-    let lut = make_lut_3x3(lut, options, pcs, false)?;
+    if lut.num_input_channels != 3 || lut.num_output_channels != 3 {
+        return Err(CmsError::UnsupportedProfileConnection);
+    }
+    let lut = make_lut_3x3(lut, options, input_color_space, is_input_pcs)?;
 
     let transform = KatanaLut3x3::<T> {
         matrix: lut.matrix,
@@ -182,7 +188,7 @@ where
         interpolation_method: lut.interpolation_method,
         clut: lut.clut,
         grid_size: lut.grid_size,
-        pcs,
+        pcs: input_color_space,
         _phantom: std::marker::PhantomData,
         bit_depth,
     };
@@ -318,6 +324,19 @@ where
         if !input.len().is_multiple_of(3) {
             return Err(CmsError::LaneMultipleOfChannels);
         }
+        if self.has_matrix {
+            self.to_pcs_loop::<Fetch, true>(input, &fetch)
+        } else {
+            self.to_pcs_loop::<Fetch, false>(input, &fetch)
+        }
+    }
+
+    #[inline(always)]
+    fn to_pcs_loop<Fetch: Fn(f32, f32, f32) -> Vector3f, const HAS_MATRIX: bool>(
+        &self,
+        input: &[T],
+        fetch: &Fetch,
+    ) -> Result<Vec<f32>, CmsError> {
         let normalizing_value = if T::FINITE {
             1.0 / ((1u32 << self.bit_depth) - 1) as f32
         } else {
@@ -333,12 +352,20 @@ where
             .iter_mut()
             .zip(input.as_chunks::<3>().0.iter())
         {
-            let linear_x =
-                lut_interp_linear_float(src[0].as_() * normalizing_value, linearization_0);
-            let linear_y =
-                lut_interp_linear_float(src[1].as_() * normalizing_value, linearization_1);
-            let linear_z =
-                lut_interp_linear_float(src[2].as_() * normalizing_value, linearization_2);
+            let mut input = Vector3f {
+                v: [
+                    src[0].as_() * normalizing_value,
+                    src[1].as_() * normalizing_value,
+                    src[2].as_() * normalizing_value,
+                ],
+            };
+            if HAS_MATRIX {
+                input = self.matrix.mul_vector(input);
+                input.v = input.v.map(|value| value.clamp(0.0, 1.0));
+            }
+            let linear_x = lut_interp_linear_float(input.v[0], linearization_0);
+            let linear_y = lut_interp_linear_float(input.v[1], linearization_1);
+            let linear_z = lut_interp_linear_float(input.v[2], linearization_2);
 
             let clut = fetch(linear_x, linear_y, linear_z);
 
@@ -503,11 +530,7 @@ mod tests {
     fn make_test_lut3x3_data() -> LutDataType {
         // Non-symmetric, non-diagonal matrix with both positive and negative off-diagonal terms
         let matrix = Matrix3d {
-            v: [
-                [1.2, -0.2, 0.1],
-                [-0.1, 1.1, 0.2],
-                [0.05, -0.15, 1.05],
-            ],
+            v: [[1.2, -0.2, 0.1], [-0.1, 1.1, 0.2], [0.05, -0.15, 1.05]],
         };
         let input_table = LutStore::Store16(vec![0, 65535, 0, 65535, 0, 65535]);
         let output_table = LutStore::Store16(vec![0, 65535, 0, 65535, 0, 65535]);
@@ -552,23 +575,59 @@ mod tests {
         let src = [0.4f32, 0.5f32, 0.6f32];
         let mut dst = [0.0f32; 3];
         stage.transform(&src, &mut dst).unwrap();
-        assert!((dst[0] - 0.44).abs() < 1e-4, "Expected ~0.44 but got {}", dst[0]);
-        assert!((dst[1] - 0.63).abs() < 1e-4, "Expected ~0.63 but got {}", dst[1]);
-        assert!((dst[2] - 0.575).abs() < 1e-4, "Expected ~0.575 but got {}", dst[2]);
+        assert!(
+            (dst[0] - 0.44).abs() < 1e-4,
+            "Expected ~0.44 but got {}",
+            dst[0]
+        );
+        assert!(
+            (dst[1] - 0.63).abs() < 1e-4,
+            "Expected ~0.63 but got {}",
+            dst[1]
+        );
+        assert!(
+            (dst[2] - 0.575).abs() < 1e-4,
+            "Expected ~0.575 but got {}",
+            dst[2]
+        );
 
         // 2. Lower clamping to 0.0: M * [0.1, 0.9, 0.1] = [-0.05, 1.00, -0.025] -> [0.0, 1.0, 0.0]
         let src_lower = [0.1f32, 0.9f32, 0.1f32];
         stage.transform(&src_lower, &mut dst).unwrap();
-        assert!((dst[0] - 0.0).abs() < 1e-4, "Expected 0.0 lower clamp but got {}", dst[0]);
-        assert!((dst[1] - 1.0).abs() < 1e-4, "Expected 1.0 but got {}", dst[1]);
-        assert!((dst[2] - 0.0).abs() < 1e-4, "Expected 0.0 lower clamp but got {}", dst[2]);
+        assert!(
+            (dst[0] - 0.0).abs() < 1e-4,
+            "Expected 0.0 lower clamp but got {}",
+            dst[0]
+        );
+        assert!(
+            (dst[1] - 1.0).abs() < 1e-4,
+            "Expected 1.0 but got {}",
+            dst[1]
+        );
+        assert!(
+            (dst[2] - 0.0).abs() < 1e-4,
+            "Expected 0.0 lower clamp but got {}",
+            dst[2]
+        );
 
         // 3. Upper clamping to 1.0: M * [0.9, 0.1, 0.8] = [1.14, 0.18, 0.87] -> [1.0, 0.18, 0.87]
         let src_upper = [0.9f32, 0.1f32, 0.8f32];
         stage.transform(&src_upper, &mut dst).unwrap();
-        assert!((dst[0] - 1.0).abs() < 1e-4, "Expected 1.0 upper clamp but got {}", dst[0]);
-        assert!((dst[1] - 0.18).abs() < 1e-4, "Expected ~0.18 but got {}", dst[1]);
-        assert!((dst[2] - 0.87).abs() < 1e-4, "Expected ~0.87 but got {}", dst[2]);
+        assert!(
+            (dst[0] - 1.0).abs() < 1e-4,
+            "Expected 1.0 upper clamp but got {}",
+            dst[0]
+        );
+        assert!(
+            (dst[1] - 0.18).abs() < 1e-4,
+            "Expected ~0.18 but got {}",
+            dst[1]
+        );
+        assert!(
+            (dst[2] - 0.87).abs() < 1e-4,
+            "Expected ~0.87 but got {}",
+            dst[2]
+        );
 
         // 4. Gating test: matrix NOT applied when pcs == DataColorSpace::Lab
         let stage_lab = stage_lut_3x3(
@@ -579,9 +638,21 @@ mod tests {
         )
         .unwrap();
         stage_lab.transform(&src, &mut dst).unwrap();
-        assert!((dst[0] - 0.4).abs() < 1e-4, "Expected 0.4 without matrix but got {}", dst[0]);
-        assert!((dst[1] - 0.5).abs() < 1e-4, "Expected 0.5 without matrix but got {}", dst[1]);
-        assert!((dst[2] - 0.6).abs() < 1e-4, "Expected 0.6 without matrix but got {}", dst[2]);
+        assert!(
+            (dst[0] - 0.4).abs() < 1e-4,
+            "Expected 0.4 without matrix but got {}",
+            dst[0]
+        );
+        assert!(
+            (dst[1] - 0.5).abs() < 1e-4,
+            "Expected 0.5 without matrix but got {}",
+            dst[1]
+        );
+        assert!(
+            (dst[2] - 0.6).abs() < 1e-4,
+            "Expected 0.6 without matrix but got {}",
+            dst[2]
+        );
 
         // 5. Gating test: matrix NOT applied when is_input_pcs == false
         let stage_not_pcs = stage_lut_3x3(
@@ -592,9 +663,21 @@ mod tests {
         )
         .unwrap();
         stage_not_pcs.transform(&src, &mut dst).unwrap();
-        assert!((dst[0] - 0.4).abs() < 1e-4, "Expected 0.4 without matrix but got {}", dst[0]);
-        assert!((dst[1] - 0.5).abs() < 1e-4, "Expected 0.5 without matrix but got {}", dst[1]);
-        assert!((dst[2] - 0.6).abs() < 1e-4, "Expected 0.6 without matrix but got {}", dst[2]);
+        assert!(
+            (dst[0] - 0.4).abs() < 1e-4,
+            "Expected 0.4 without matrix but got {}",
+            dst[0]
+        );
+        assert!(
+            (dst[1] - 0.5).abs() < 1e-4,
+            "Expected 0.5 without matrix but got {}",
+            dst[1]
+        );
+        assert!(
+            (dst[2] - 0.6).abs() < 1e-4,
+            "Expected 0.6 without matrix but got {}",
+            dst[2]
+        );
     }
 
     #[cfg(feature = "any_to_any")]
@@ -613,21 +696,46 @@ mod tests {
         .unwrap();
         let mut dst = [0.0f32; 3];
         output_stage.to_output(&mut src, &mut dst).unwrap();
-        assert!((dst[0] - 0.44).abs() < 1e-4, "Expected ~0.44 but got {}", dst[0]);
-        assert!((dst[1] - 0.63).abs() < 1e-4, "Expected ~0.63 but got {}", dst[1]);
-        assert!((dst[2] - 0.575).abs() < 1e-4, "Expected ~0.575 but got {}", dst[2]);
+        assert!(
+            (dst[0] - 0.44).abs() < 1e-4,
+            "Expected ~0.44 but got {}",
+            dst[0]
+        );
+        assert!(
+            (dst[1] - 0.63).abs() < 1e-4,
+            "Expected ~0.63 but got {}",
+            dst[1]
+        );
+        assert!(
+            (dst[2] - 0.575).abs() < 1e-4,
+            "Expected ~0.575 but got {}",
+            dst[2]
+        );
 
         // katana_input_stage_lut_3x3 has is_input_pcs = false -> matrix must NOT be applied
         let input_stage = katana_input_stage_lut_3x3::<f32>(
             &lut_data,
             TransformOptions::default(),
             DataColorSpace::Xyz,
+            false,
             8,
         )
         .unwrap();
         let dst_vec = input_stage.to_pcs(&src).unwrap();
-        assert!((dst_vec[0] - 0.4).abs() < 1e-4, "Expected 0.4 without matrix but got {}", dst_vec[0]);
-        assert!((dst_vec[1] - 0.5).abs() < 1e-4, "Expected 0.5 without matrix but got {}", dst_vec[1]);
-        assert!((dst_vec[2] - 0.6).abs() < 1e-4, "Expected 0.6 without matrix but got {}", dst_vec[2]);
+        assert!(
+            (dst_vec[0] - 0.4).abs() < 1e-4,
+            "Expected 0.4 without matrix but got {}",
+            dst_vec[0]
+        );
+        assert!(
+            (dst_vec[1] - 0.5).abs() < 1e-4,
+            "Expected 0.5 without matrix but got {}",
+            dst_vec[1]
+        );
+        assert!(
+            (dst_vec[2] - 0.6).abs() < 1e-4,
+            "Expected 0.6 without matrix but got {}",
+            dst_vec[2]
+        );
     }
 }
