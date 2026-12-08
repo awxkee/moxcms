@@ -38,7 +38,8 @@ use crate::err::try_vec;
 use crate::mlaf::mlaf;
 use crate::{
     CmsError, ColorProfile, DataColorSpace, InPlaceStage, InterpolationMethod, Layout,
-    LutWarehouse, Matrix3f, RenderingIntent, Stage, TransformExecutor, TransformOptions,
+    LutWarehouse, Matrix3f, ProfileClass, RenderingIntent, Stage, TransformExecutor,
+    TransformOptions,
 };
 use num_traits::AsPrimitive;
 use std::sync::Arc;
@@ -793,7 +794,13 @@ where
 
             match device_to_pcs {
                 LutWarehouse::Lut(lut_data_type) => {
-                    lut = create_lut3x3(lut_data_type, &lut, options, source.pcs, false)?;
+                    lut = create_lut3x3(
+                        lut_data_type,
+                        &lut,
+                        options,
+                        source.color_space,
+                        source.profile_class == ProfileClass::Abstract,
+                    )?;
                 }
                 LutWarehouse::Multidimensional(mab) => prepare_mab_3x3(mab, &mut lut, options)?,
             }
@@ -823,9 +830,13 @@ where
             .get_pcs_to_device(options.rendering_intent)
             .ok_or(CmsError::UnsupportedProfileConnection)?
         {
-            LutWarehouse::Lut(lut_type) => {
-                create_lut3x4(lut_type, &lut, pcs_table_options(options, dest.pcs), dest.pcs, true)?
-            }
+            LutWarehouse::Lut(lut_type) => create_lut3x4(
+                lut_type,
+                &lut,
+                pcs_table_options(options, dest.pcs),
+                dest.pcs,
+                true,
+            )?,
             LutWarehouse::Multidimensional(m_curves) => {
                 prepare_mba_3x4(m_curves, &mut lut, options, dest.pcs)?
             }
@@ -889,9 +900,13 @@ where
                     match source.get_device_to_pcs(options.rendering_intent).ok_or(
                         CmsError::UnsupportedLutRenderingIntent(source.rendering_intent),
                     )? {
-                        LutWarehouse::Lut(lut) => {
-                            katana_input_stage_lut_3x3::<T>(lut, options, source.pcs, BIT_DEPTH)?
-                        }
+                        LutWarehouse::Lut(lut) => katana_input_stage_lut_3x3::<T>(
+                            lut,
+                            options,
+                            source.color_space,
+                            source.profile_class == ProfileClass::Abstract,
+                            BIT_DEPTH,
+                        )?,
                         LutWarehouse::Multidimensional(mab) => {
                             multi_dimensional_3x3_to_pcs::<T>(mab, options, source.pcs, BIT_DEPTH)?
                         }
@@ -955,7 +970,13 @@ where
 
             match device_to_pcs {
                 LutWarehouse::Lut(lut_data_type) => {
-                    lut = create_lut3x3(lut_data_type, &lut, options, source.pcs, false)?;
+                    lut = create_lut3x3(
+                        lut_data_type,
+                        &lut,
+                        options,
+                        source.color_space,
+                        source.profile_class == ProfileClass::Abstract,
+                    )?;
                 }
                 LutWarehouse::Multidimensional(mab) => prepare_mab_3x3(mab, &mut lut, options)?,
             }

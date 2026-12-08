@@ -29,11 +29,14 @@
 #![cfg(feature = "neon_luts")]
 use crate::conversions::LutBarycentricReduction;
 use crate::conversions::interpolator::BarycentricWeight;
+use crate::conversions::interpolator::{
+    PackedWeightF32, PackedWeightQ0_15, lut_edge_padding, pack_weights, pack_weights_f32,
+};
 use crate::conversions::lut_transforms::Lut3x3Factory;
+use crate::conversions::neon::NeonAlignedF32;
 use crate::conversions::neon::interpolator::*;
 use crate::conversions::neon::interpolator_q0_15::NeonAlignedI16x4;
 use crate::conversions::neon::t_lut3_to_3_q0_15::TransformLut3x3NeonQ0_15;
-use crate::conversions::neon::{NeonAlignedF32, assert_barycentric_lut_size_precondition};
 use crate::transform::PointeeSizeExpressible;
 use crate::{
     BarycentricWeightScale, CmsError, DataColorSpace, InterpolationMethod, Layout,
@@ -58,7 +61,7 @@ struct TransformLut3x3Neon<
     _phantom: PhantomData<T>,
     _phantom1: PhantomData<U>,
     interpolation_method: InterpolationMethod,
-    weights: Box<[BarycentricWeight<f32>; BINS]>,
+    weights: Box<[PackedWeightF32; BINS]>,
     color_space: DataColorSpace,
     is_linear: bool,
 }
@@ -249,12 +252,13 @@ impl Lut3x3Factory for NeonLut3x3Factory {
                         0,
                     ])
                 })
+                .chain((0..lut_edge_padding::<GRID_SIZE>()).map(|_| NeonAlignedI16x4([0; 4])))
                 .collect::<Vec<_>>();
 
             return match options.barycentric_weight_scale {
                 BarycentricWeightScale::Low => {
                     let bins = BarycentricWeight::<i16>::create_ranged_256::<GRID_SIZE>();
-                    assert_barycentric_lut_size_precondition::<i16, GRID_SIZE>(bins.as_slice());
+                    let bins = pack_weights::<PackedWeightQ0_15, GRID_SIZE, _>(&bins, lut.len(), 1);
                     Arc::new(TransformLut3x3NeonQ0_15::<
                         T,
                         u8,
@@ -277,7 +281,7 @@ impl Lut3x3Factory for NeonLut3x3Factory {
                 #[cfg(feature = "options")]
                 BarycentricWeightScale::High => {
                     let bins = BarycentricWeight::<i16>::create_binned::<GRID_SIZE, BINS>();
-                    assert_barycentric_lut_size_precondition::<i16, GRID_SIZE>(bins.as_slice());
+                    let bins = pack_weights::<PackedWeightQ0_15, GRID_SIZE, _>(&bins, lut.len(), 1);
                     Arc::new(TransformLut3x3NeonQ0_15::<
                         T,
                         u16,
@@ -304,11 +308,17 @@ impl Lut3x3Factory for NeonLut3x3Factory {
             .0
             .iter()
             .map(|x| NeonAlignedF32([x[0], x[1], x[2], 0f32]))
+            .chain((0..lut_edge_padding::<GRID_SIZE>()).map(|_| NeonAlignedF32([0f32; 4])))
             .collect::<Vec<_>>();
         match options.barycentric_weight_scale {
             BarycentricWeightScale::Low => {
                 let bins = BarycentricWeight::<f32>::create_ranged_256::<GRID_SIZE>();
-                assert_barycentric_lut_size_precondition::<f32, GRID_SIZE>(bins.as_slice());
+                let bins = pack_weights_f32::<GRID_SIZE, _>(
+                    &bins,
+                    lut.len(),
+                    1,
+                    options.interpolation_method,
+                );
                 Arc::new(TransformLut3x3Neon::<
                     T,
                     u8,
@@ -331,7 +341,12 @@ impl Lut3x3Factory for NeonLut3x3Factory {
             #[cfg(feature = "options")]
             BarycentricWeightScale::High => {
                 let bins = BarycentricWeight::<f32>::create_binned::<GRID_SIZE, BINS>();
-                assert_barycentric_lut_size_precondition::<f32, GRID_SIZE>(bins.as_slice());
+                let bins = pack_weights_f32::<GRID_SIZE, _>(
+                    &bins,
+                    lut.len(),
+                    1,
+                    options.interpolation_method,
+                );
                 Arc::new(TransformLut3x3Neon::<
                     T,
                     u16,

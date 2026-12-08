@@ -87,6 +87,344 @@ pub(crate) fn load_bary_weights<V: Copy, U: AsPrimitive<usize>, const BINS: usiz
     )
 }
 
+/// Compact interpolation weight for SIMD LUT executors: the lower grid node and the fraction.
+///
+/// The upper node is always `x + 1`. At the grid edge, where there is no upper node,
+/// the fraction is zero so whatever is read there never contributes to the result;
+/// LUT carries [lut_edge_padding] entries to keep such reads in bounds.
+#[allow(dead_code)]
+pub(crate) trait PackedWeight: Copy + Default {
+    type W: Copy;
+    fn pack(weight: BarycentricWeight<Self::W>) -> Self;
+    fn unpack(self) -> (u32, Self::W);
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+#[allow(dead_code)]
+pub(crate) struct PackedWeightF32 {
+    x: u32,
+    w: f32,
+}
+
+/// `x << 16 | w`, single load per channel.
+#[repr(transparent)]
+#[derive(Copy, Clone, Default)]
+#[allow(dead_code)]
+pub(crate) struct PackedWeightQ0_15(u32);
+
+impl PackedWeight for PackedWeightF32 {
+    type W = f32;
+    #[inline]
+    fn pack(weight: BarycentricWeight<f32>) -> Self {
+        Self {
+            x: weight.x as u32,
+            w: if weight.x_n == weight.x { 0. } else { weight.w },
+        }
+    }
+    #[inline(always)]
+    fn unpack(self) -> (u32, f32) {
+        (self.x, self.w)
+    }
+}
+
+impl PackedWeight for PackedWeightQ0_15 {
+    type W = i16;
+    #[inline]
+    fn pack(weight: BarycentricWeight<i16>) -> Self {
+        let w = if weight.x_n == weight.x { 0 } else { weight.w };
+        Self(((weight.x as u32) << 16) | (w as u16 as u32))
+    }
+    #[inline(always)]
+    fn unpack(self) -> (u32, i16) {
+        (self.0 >> 16, self.0 as i16)
+    }
+}
+
+/// Amount of entries that must follow the last LUT node: interpolators read
+/// up to `(x + 1, y + 1, z + 1)` and its `z` neighbor without checking for the grid edge.
+#[allow(dead_code)]
+pub(crate) const fn lut_edge_padding<const GRID_SIZE: usize>() -> usize {
+    GRID_SIZE * GRID_SIZE + GRID_SIZE + 2
+}
+
+/// Packs weights and ensures that interpolator never goes out of bounds.
+///
+/// `cubes` is count of 3D grids in the LUT.
+#[allow(dead_code)]
+pub(crate) fn pack_weights<P: PackedWeight, const GRID_SIZE: usize, const BINS: usize>(
+    weights: &[BarycentricWeight<P::W>; BINS],
+    lut_len: usize,
+    cubes: usize,
+) -> Box<[P; BINS]> {
+    for weight in weights.iter() {
+        assert!(weight.x >= 0 && (weight.x as usize) < GRID_SIZE && GRID_SIZE < 65536);
+        assert!(weight.x_n == weight.x + 1 || weight.x_n == weight.x);
+    }
+    let cube_size = GRID_SIZE * GRID_SIZE * GRID_SIZE;
+    assert!(cubes > 0 && lut_len >= cube_size * cubes + lut_edge_padding::<GRID_SIZE>());
+    let packed = weights.iter().map(|&x| P::pack(x)).collect::<Box<[P]>>();
+    match packed.try_into() {
+        Ok(v) => v,
+        Err(_) => unreachable!(),
+    }
+}
+
+/// Number of entries a grid node takes in the K-inner layout of a 4D LUT,
+/// see [collect_k_inner].
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) const fn k_inner_stride<const GRID_SIZE: usize>() -> usize {
+    GRID_SIZE + 1
+}
+
+/// Lays a 4D grid out with the last input (K) as the innermost axis.
+///
+/// Entry of the node `n = (x * G + y) * G + z` at the plane `k` is at `n * (G + 1) + k`,
+/// so both K planes of any node are adjacent in memory and are read at once.
+/// Each node carries a copy of its last plane, therefore `k + 1` is always readable,
+/// and the grid is followed by [lut_edge_padding] zero nodes, so `x + 1`, `y + 1`, `z + 1`
+/// are readable as well.
+#[allow(dead_code)]
+pub(crate) fn collect_k_inner<E: Copy + Default, const GRID_SIZE: usize>(
+    lut: crate::conversions::lut_transforms::Grid4x3<'_>,
+    map: impl Fn(&[f32; 3]) -> E,
+) -> Result<Vec<E>, crate::CmsError> {
+    use crate::conversions::lut_transforms::Grid4x3;
+    let cube = GRID_SIZE * GRID_SIZE * GRID_SIZE;
+    let stride = k_inner_stride::<GRID_SIZE>();
+    let len = (cube + lut_edge_padding::<GRID_SIZE>()) * stride;
+    let mut out: Vec<E> = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| crate::CmsError::OutOfMemory(len))?;
+    out.resize(len, E::default());
+    match lut {
+        Grid4x3::Whole(lut) => {
+            if lut.len() != cube * GRID_SIZE * 3 {
+                return Err(crate::CmsError::LaneSizeMismatch);
+            }
+            for (k, plane) in lut.chunks_exact(cube * 3).enumerate() {
+                for (dst, src) in out.chunks_exact_mut(stride).zip(plane.as_chunks::<3>().0) {
+                    dst[k] = map(src);
+                }
+            }
+        }
+        Grid4x3::Planes {
+            planes,
+            plane,
+            mut fill,
+        } => {
+            if planes != GRID_SIZE || plane != cube {
+                return Err(crate::CmsError::LaneSizeMismatch);
+            }
+            let mut part: Vec<f32> = Vec::new();
+            part.try_reserve_exact(cube * 3)
+                .map_err(|_| crate::CmsError::OutOfMemory(cube * 3))?;
+            part.resize(cube * 3, 0f32);
+            for k in 0..GRID_SIZE {
+                fill(k, &mut part)?;
+                for (dst, src) in out.chunks_exact_mut(stride).zip(part.as_chunks::<3>().0) {
+                    dst[k] = map(src);
+                }
+            }
+        }
+    }
+    for node in out.chunks_exact_mut(stride).take(cube) {
+        node[GRID_SIZE] = node[GRID_SIZE - 1];
+    }
+    Ok(out)
+}
+
+/// Checks that LUT is as long as [collect_k_inner] makes it, the hot loops rely on it.
+#[allow(dead_code)]
+pub(crate) fn assert_k_inner_lut<const GRID_SIZE: usize>(lut_len: usize) {
+    let cube = GRID_SIZE * GRID_SIZE * GRID_SIZE;
+    // offsets in the hot loops are `u32`
+    assert!(
+        GRID_SIZE >= 2
+            && lut_len < u32::MAX as usize
+            && lut_len == (cube + lut_edge_padding::<GRID_SIZE>()) * k_inner_stride::<GRID_SIZE>()
+    );
+}
+
+/// Packs float weights for the given interpolation method.
+///
+/// Pyramid picks its apex by strict comparison of the weights, so the rounding residue the
+/// weight has at the last grid node must be preserved to keep the selection unchanged; its
+/// kernels clamp the strides at the edge, therefore a non-zero weight there is harmless.
+/// The other methods read `x + 1` unconditionally and need the weight to be exactly zero.
+#[allow(dead_code)]
+pub(crate) fn pack_weights_f32<const GRID_SIZE: usize, const BINS: usize>(
+    weights: &[BarycentricWeight<f32>; BINS],
+    lut_len: usize,
+    cubes: usize,
+    method: crate::transform::InterpolationMethod,
+) -> Box<[PackedWeightF32; BINS]> {
+    #[allow(unused_mut)]
+    let mut packed = pack_weights::<PackedWeightF32, GRID_SIZE, BINS>(weights, lut_len, cubes);
+    #[cfg(feature = "options")]
+    if method == crate::transform::InterpolationMethod::Pyramid {
+        for (dst, src) in packed.iter_mut().zip(weights.iter()) {
+            dst.w = src.w;
+        }
+    }
+    #[cfg(not(feature = "options"))]
+    let _ = method;
+    packed
+}
+
+/// Does the three weight lookups that open every SIMD `interpolate` method:
+/// three floor indices, three ceil indices, three weight fractions.
+#[inline(always)]
+#[allow(clippy::type_complexity)]
+#[allow(dead_code)]
+pub(crate) fn load_packed_weights<P: PackedWeight, U: AsPrimitive<usize>, const BINS: usize>(
+    lut: &[P; BINS],
+    in_r: U,
+    in_g: U,
+    in_b: U,
+) -> (i32, i32, i32, i32, i32, i32, P::W, P::W, P::W) {
+    let (x, rx) = lut[in_r.as_().min(BINS - 1)].unpack();
+    let (y, ry) = lut[in_g.as_().min(BINS - 1)].unpack();
+    let (z, rz) = lut[in_b.as_().min(BINS - 1)].unpack();
+    let (x, y, z) = (x as i32, y as i32, z as i32);
+    (x, y, z, x + 1, y + 1, z + 1, rx, ry, rz)
+}
+
+/// Flat offset of the cell origin and per-axis strides to the next grid node.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn tetra_offsets<const GRID_SIZE: usize>(
+    x: i32,
+    y: i32,
+    z: i32,
+) -> (u32, u32, u32, u32) {
+    let g = GRID_SIZE as u32;
+    let base = x as u32 * (g * g) + y as u32 * g + z as u32;
+    (base, g * g, g, 1)
+}
+
+/// Scales node offsets to entry offsets of LUT where a node takes `stride` entries.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn scale_offsets(stride: u32, offsets: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+    let (base, ox, oy, oz) = offsets;
+    (base * stride, ox * stride, oy * stride, oz * stride)
+}
+
+/// Sorts weights descending, returns `(max, mid, min, offset of max axis, offset of min axis)`.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn tetra_sort_f32(
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    ox: u32,
+    oy: u32,
+    oz: u32,
+) -> (f32, f32, f32, u32, u32) {
+    let xy = rx >= ry;
+    let hi_w = rx.max(ry);
+    let lo_w = rx.min(ry);
+    let hi_o = if xy { ox } else { oy };
+    let lo_o = if xy { oy } else { ox };
+    let o_max = if hi_w >= rz { hi_o } else { oz };
+    let o_min = if lo_w >= rz { oz } else { lo_o };
+    let w_max = hi_w.max(rz);
+    let w_min = lo_w.min(rz);
+    let w_mid = lo_w.max(hi_w.min(rz));
+    (w_max, w_mid, w_min, o_max, o_min)
+}
+
+/// Sorts weights descending, returns `(max, mid, min, offset of max axis, offset of min axis)`.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn tetra_sort_i16(
+    rx: i16,
+    ry: i16,
+    rz: i16,
+    ox: u32,
+    oy: u32,
+    oz: u32,
+) -> (i16, i16, i16, u32, u32) {
+    let xy = rx >= ry;
+    let hi_w = rx.max(ry);
+    let lo_w = rx.min(ry);
+    let hi_o = if xy { ox } else { oy };
+    let lo_o = if xy { oy } else { ox };
+    let o_max = if hi_w >= rz { hi_o } else { oz };
+    let o_min = if lo_w >= rz { oz } else { lo_o };
+    let w_max = hi_w.max(rz);
+    let w_min = lo_w.min(rz);
+    let w_mid = lo_w.max(hi_w.min(rz));
+    (w_max, w_mid, w_min, o_max, o_min)
+}
+
+/// Same as [tetra_offsets], but strides are zero where there is no next grid node.
+///
+/// Needed where a vertex beyond the grid edge might be taken with non-zero weight
+/// of another axis, so it should fold to the node at the edge.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn clamped_offsets<const GRID_SIZE: usize>(
+    x: i32,
+    y: i32,
+    z: i32,
+) -> (u32, u32, u32, u32) {
+    let g = GRID_SIZE as u32;
+    let last = g - 1;
+    let base = x as u32 * (g * g) + y as u32 * g + z as u32;
+    (
+        base,
+        if (x as u32) < last { g * g } else { 0 },
+        if (y as u32) < last { g } else { 0 },
+        if (z as u32) < last { 1 } else { 0 },
+    )
+}
+
+/// Picks the pyramid for the cell: returns weights and strides of the axis along which
+/// the pyramid apex is approached, followed by those of the two axes of its base
+/// `(w_m, w_p, w_q, o_p, o_q)`; apex is the far corner of the cell so its stride is not needed.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn pyramid_select<W: Copy + PartialOrd>(
+    dr: W,
+    dg: W,
+    db: W,
+    ox: u32,
+    oy: u32,
+    oz: u32,
+) -> (W, W, W, u32, u32) {
+    let apex_b = (dr > db) & (dg > db);
+    let apex_r = !apex_b & (db > dr) & (dg > dr);
+    // otherwise apex is on the green axis
+    let w_m = if apex_b {
+        db
+    } else if apex_r {
+        dr
+    } else {
+        dg
+    };
+    let w_p = if apex_r { db } else { dr };
+    let o_p = if apex_r { oz } else { ox };
+    let w_q = if apex_b | apex_r { dg } else { db };
+    let o_q = if apex_b | apex_r { oy } else { oz };
+    (w_m, w_p, w_q, o_p, o_q)
+}
+
+/// Picks the prism for the cell: of red and blue returns the greater weight, then the lower one,
+/// and the stride of the greater `(w_hi, w_lo, o_hi)`.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn prism_select<W: Copy + PartialOrd>(dr: W, db: W, ox: u32, oz: u32) -> (W, W, u32) {
+    let blue = db > dr;
+    (
+        if blue { db } else { dr },
+        if blue { dr } else { db },
+        if blue { oz } else { ox },
+    )
+}
+
 impl BarycentricWeight<f32> {
     pub(crate) fn create_ranged_256<const GRID_SIZE: usize>() -> Box<[BarycentricWeight<f32>; 256]>
     {

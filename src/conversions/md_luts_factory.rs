@@ -34,9 +34,10 @@ use crate::conversions::katana::{
     katana_multi_dimensional_nx3_to_pcs, katana_output_make_lut_3xn, katana_pcs_lab_v2_to_v4,
     katana_pcs_lab_v4_to_v2, katana_prepare_inverse_lut_rgb_xyz,
 };
+use crate::conversions::lut3x3::katana_input_stage_lut_3x3;
 use crate::{
     CmsError, ColorProfile, DataColorSpace, GammaLutInterpolate, Layout, LutWarehouse,
-    PointeeSizeExpressible, TransformExecutor, TransformOptions,
+    PointeeSizeExpressible, ProfileClass, TransformExecutor, TransformOptions,
 };
 use num_traits::AsPrimitive;
 use std::sync::Arc;
@@ -80,6 +81,13 @@ where
         false => match source.get_device_to_pcs(options.rendering_intent).ok_or(
             CmsError::UnsupportedLutRenderingIntent(source.rendering_intent),
         )? {
+            LutWarehouse::Lut(lut)
+                if source.profile_class == ProfileClass::Abstract
+                    && source.color_space == DataColorSpace::Xyz =>
+            {
+                source.color_space.check_layout(src_layout)?;
+                katana_input_stage_lut_3x3::<T>(lut, options, source.color_space, true, BIT_DEPTH)?
+            }
             LutWarehouse::Lut(lut) => katana_input_make_lut_nx3::<T>(
                 src_layout,
                 src_layout.channels(),

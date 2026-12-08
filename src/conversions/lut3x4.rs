@@ -290,15 +290,10 @@ mod tests {
     fn test_lut3x4_matrix_application() {
         // Non-symmetric, non-diagonal matrix with both positive and negative off-diagonal terms
         let matrix = Matrix3d {
-            v: [
-                [1.2, -0.2, 0.1],
-                [-0.1, 1.1, 0.2],
-                [0.05, -0.15, 1.05],
-            ],
+            v: [[1.2, -0.2, 0.1], [-0.1, 1.1, 0.2], [0.05, -0.15, 1.05]],
         };
         let input_table = LutStore::Store16(vec![0, 65535, 0, 65535, 0, 65535]);
-        let output_table =
-            LutStore::Store16(vec![0, 65535, 0, 65535, 0, 65535, 0, 65535]);
+        let output_table = LutStore::Store16(vec![0, 65535, 0, 65535, 0, 65535, 0, 65535]);
         let mut clut = Vec::new();
         // 2x2x2 cube mapping (r, g, b) to (r, g, b, 0.5)
         for r in 0..2 {
@@ -336,24 +331,64 @@ mod tests {
         let src = [0.4f32, 0.5f32, 0.6f32];
         let mut dst = [0.0f32; 4];
         stage.transform(&src, &mut dst).unwrap();
-        assert!((dst[0] - 0.44).abs() < 1e-4, "Expected ~0.44 but got {}", dst[0]);
-        assert!((dst[1] - 0.63).abs() < 1e-4, "Expected ~0.63 but got {}", dst[1]);
-        assert!((dst[2] - 0.575).abs() < 1e-4, "Expected ~0.575 but got {}", dst[2]);
-        assert!((dst[3] - 0.5).abs() < 1e-3, "Expected ~0.5 but got {}", dst[3]);
+        assert!(
+            (dst[0] - 0.44).abs() < 1e-4,
+            "Expected ~0.44 but got {}",
+            dst[0]
+        );
+        assert!(
+            (dst[1] - 0.63).abs() < 1e-4,
+            "Expected ~0.63 but got {}",
+            dst[1]
+        );
+        assert!(
+            (dst[2] - 0.575).abs() < 1e-4,
+            "Expected ~0.575 but got {}",
+            dst[2]
+        );
+        assert!(
+            (dst[3] - 0.5).abs() < 1e-3,
+            "Expected ~0.5 but got {}",
+            dst[3]
+        );
 
         // 2. Lower clamping to 0.0: M * [0.1, 0.9, 0.1] = [-0.05, 1.00, -0.025] -> [0.0, 1.0, 0.0]
         let src_lower = [0.1f32, 0.9f32, 0.1f32];
         stage.transform(&src_lower, &mut dst).unwrap();
-        assert!((dst[0] - 0.0).abs() < 1e-4, "Expected 0.0 lower clamp but got {}", dst[0]);
-        assert!((dst[1] - 1.0).abs() < 1e-4, "Expected 1.0 but got {}", dst[1]);
-        assert!((dst[2] - 0.0).abs() < 1e-4, "Expected 0.0 lower clamp but got {}", dst[2]);
+        assert!(
+            (dst[0] - 0.0).abs() < 1e-4,
+            "Expected 0.0 lower clamp but got {}",
+            dst[0]
+        );
+        assert!(
+            (dst[1] - 1.0).abs() < 1e-4,
+            "Expected 1.0 but got {}",
+            dst[1]
+        );
+        assert!(
+            (dst[2] - 0.0).abs() < 1e-4,
+            "Expected 0.0 lower clamp but got {}",
+            dst[2]
+        );
 
         // 3. Upper clamping to 1.0: M * [0.9, 0.1, 0.8] = [1.14, 0.18, 0.87] -> [1.0, 0.18, 0.87]
         let src_upper = [0.9f32, 0.1f32, 0.8f32];
         stage.transform(&src_upper, &mut dst).unwrap();
-        assert!((dst[0] - 1.0).abs() < 1e-4, "Expected 1.0 upper clamp but got {}", dst[0]);
-        assert!((dst[1] - 0.18).abs() < 1e-4, "Expected ~0.18 but got {}", dst[1]);
-        assert!((dst[2] - 0.87).abs() < 1e-4, "Expected ~0.87 but got {}", dst[2]);
+        assert!(
+            (dst[0] - 1.0).abs() < 1e-4,
+            "Expected 1.0 upper clamp but got {}",
+            dst[0]
+        );
+        assert!(
+            (dst[1] - 0.18).abs() < 1e-4,
+            "Expected ~0.18 but got {}",
+            dst[1]
+        );
+        assert!(
+            (dst[2] - 0.87).abs() < 1e-4,
+            "Expected ~0.87 but got {}",
+            dst[2]
+        );
 
         // 4. Gating test: matrix NOT applied when pcs == DataColorSpace::Lab
         let stage_lab = stage_lut_3x4(
@@ -364,9 +399,21 @@ mod tests {
         )
         .unwrap();
         stage_lab.transform(&src, &mut dst).unwrap();
-        assert!((dst[0] - 0.4).abs() < 1e-4, "Expected 0.4 without matrix but got {}", dst[0]);
-        assert!((dst[1] - 0.5).abs() < 1e-4, "Expected 0.5 without matrix but got {}", dst[1]);
-        assert!((dst[2] - 0.6).abs() < 1e-4, "Expected 0.6 without matrix but got {}", dst[2]);
+        assert!(
+            (dst[0] - 0.4).abs() < 1e-4,
+            "Expected 0.4 without matrix but got {}",
+            dst[0]
+        );
+        assert!(
+            (dst[1] - 0.5).abs() < 1e-4,
+            "Expected 0.5 without matrix but got {}",
+            dst[1]
+        );
+        assert!(
+            (dst[2] - 0.6).abs() < 1e-4,
+            "Expected 0.6 without matrix but got {}",
+            dst[2]
+        );
 
         // 5. Gating test: matrix NOT applied when is_input_pcs == false
         let stage_not_pcs = stage_lut_3x4(
@@ -377,8 +424,20 @@ mod tests {
         )
         .unwrap();
         stage_not_pcs.transform(&src, &mut dst).unwrap();
-        assert!((dst[0] - 0.4).abs() < 1e-4, "Expected 0.4 without matrix but got {}", dst[0]);
-        assert!((dst[1] - 0.5).abs() < 1e-4, "Expected 0.5 without matrix but got {}", dst[1]);
-        assert!((dst[2] - 0.6).abs() < 1e-4, "Expected 0.6 without matrix but got {}", dst[2]);
+        assert!(
+            (dst[0] - 0.4).abs() < 1e-4,
+            "Expected 0.4 without matrix but got {}",
+            dst[0]
+        );
+        assert!(
+            (dst[1] - 0.5).abs() < 1e-4,
+            "Expected 0.5 without matrix but got {}",
+            dst[1]
+        );
+        assert!(
+            (dst[2] - 0.6).abs() < 1e-4,
+            "Expected 0.6 without matrix but got {}",
+            dst[2]
+        );
     }
 }

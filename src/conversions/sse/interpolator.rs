@@ -27,7 +27,13 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "sse_luts")]
-use crate::conversions::interpolator::{BarycentricWeight, load_bary_weights};
+use crate::conversions::interpolator::{
+    PackedWeightF32, k_inner_stride, load_packed_weights, scale_offsets, tetra_offsets,
+};
+#[cfg(feature = "options")]
+use crate::conversions::interpolator::{
+    clamped_offsets, prism_select, pyramid_select, tetra_sort_f32,
+};
 use crate::math::FusedMultiplyAdd;
 use num_traits::AsPrimitive;
 #[cfg(target_arch = "x86")]
@@ -37,6 +43,7 @@ use std::arch::x86_64::*;
 use std::ops::{Add, Mul, Sub};
 
 #[repr(align(16), C)]
+#[derive(Copy, Clone, Default)]
 pub(crate) struct SseAlignedF32(pub(crate) [f32; 4]);
 
 #[cfg(feature = "options")]
@@ -51,7 +58,16 @@ pub(crate) struct PrismaticSse<const GRID_SIZE: usize> {}
 pub(crate) struct TrilinearSse<const GRID_SIZE: usize> {}
 
 trait Fetcher<T> {
+    #[allow(dead_code)]
     fn fetch(&self, x: i32, y: i32, z: i32) -> T;
+    /// Fetches by a flat offset that was already composed from in-range grid positions.
+    #[allow(dead_code)]
+    fn fetch_at(&self, offset: u32) -> T;
+    /// Number of LUT entries a grid node takes, `fetch_at` takes offsets in entries.
+    #[inline(always)]
+    fn stride(&self) -> u32 {
+        1
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -113,18 +129,69 @@ struct TetrahedralSseFetchVector<'a, const GRID_SIZE: usize> {
 }
 
 /// LUT size here is always fixed size (GRID_SIZE^3) and its use
-/// is hardened at [crate::conversions::sse::assert_barycentric_lut_size_precondition].
+/// is hardened at [crate::conversions::interpolator::pack_weights].
 impl<const GRID_SIZE: usize> Fetcher<SseVector> for TetrahedralSseFetchVector<'_, GRID_SIZE> {
     #[inline(always)]
     fn fetch(&self, x: i32, y: i32, z: i32) -> SseVector {
         let offset = (x as u32 * (GRID_SIZE as u32 * GRID_SIZE as u32)
             + y as u32 * GRID_SIZE as u32
             + z as u32) as usize;
+        self.fetch_at(offset as u32)
+    }
+
+    #[inline(always)]
+    fn fetch_at(&self, offset: u32) -> SseVector {
+        let offset = offset as usize;
         let jx = unsafe { self.cube.get_unchecked(offset..) };
         SseVector {
             v: unsafe { _mm_load_ps(jx.as_ptr() as *const _) },
         }
     }
+}
+
+/// Reads a plane of the K-inner 4D LUT,
+/// see [crate::conversions::interpolator::collect_k_inner].
+struct KInnerSseFetchVector<'a, const GRID_SIZE: usize> {
+    cube: &'a [SseAlignedF32],
+}
+
+/// LUT size here is always fixed and its use is hardened at
+/// [crate::conversions::interpolator::assert_k_inner_lut].
+impl<const GRID_SIZE: usize> Fetcher<SseVector> for KInnerSseFetchVector<'_, GRID_SIZE> {
+    #[inline(always)]
+    fn fetch(&self, x: i32, y: i32, z: i32) -> SseVector {
+        let offset = x as u32 * (GRID_SIZE as u32 * GRID_SIZE as u32)
+            + y as u32 * GRID_SIZE as u32
+            + z as u32;
+        self.fetch_at(offset * self.stride())
+    }
+
+    #[inline(always)]
+    fn fetch_at(&self, offset: u32) -> SseVector {
+        SseVector {
+            v: unsafe { _mm_load_ps(self.cube.as_ptr().add(offset as usize).cast()) },
+        }
+    }
+
+    #[inline(always)]
+    fn stride(&self) -> u32 {
+        k_inner_stride::<GRID_SIZE>() as u32
+    }
+}
+
+/// Interpolates a K plane of a 4D LUT.
+///
+/// `table` is LUT in the K-inner layout, see [crate::conversions::interpolator::collect_k_inner],
+/// starting at the K node.
+pub(crate) trait SseMdInterpolationKInner<const BINS: usize, U: AsPrimitive<usize>> {
+    fn inter3_sse_k_inner(
+        &self,
+        table: &[SseAlignedF32],
+        in_r: U,
+        in_g: U,
+        in_b: U,
+        lut: &[PackedWeightF32; BINS],
+    ) -> SseVector;
 }
 
 pub(crate) trait SseMdInterpolation<const BINS: usize, U: AsPrimitive<usize>> {
@@ -134,7 +201,7 @@ pub(crate) trait SseMdInterpolation<const BINS: usize, U: AsPrimitive<usize>> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
+        lut: &[PackedWeightF32; BINS],
     ) -> SseVector;
 }
 
@@ -146,52 +213,24 @@ impl<const GRID_SIZE: usize> TetrahedralSse<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
+        lut: &[PackedWeightF32; BINS],
         r: impl Fetcher<SseVector>,
     ) -> SseVector {
-        let (x, y, z, x_n, y_n, z_n, rx, ry, rz) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, rx, ry, rz) = load_packed_weights(lut, in_r, in_g, in_b);
 
-        let c0 = r.fetch(x, y, z);
+        let (base, ox, oy, oz) = scale_offsets(r.stride(), tetra_offsets::<GRID_SIZE>(x, y, z));
+        let (w_max, w_mid, w_min, o_max, o_min) = tetra_sort_f32(rx, ry, rz, ox, oy, oz);
 
-        let c2;
-        let c1;
-        let c3;
-        if rx >= ry {
-            if ry >= rz {
-                //rx >= ry && ry >= rz
-                c1 = r.fetch(x_n, y, z) - c0;
-                c2 = r.fetch(x_n, y_n, z) - r.fetch(x_n, y, z);
-                c3 = r.fetch(x_n, y_n, z_n) - r.fetch(x_n, y_n, z);
-            } else if rx >= rz {
-                //rx >= rz && rz >= ry
-                c1 = r.fetch(x_n, y, z) - c0;
-                c2 = r.fetch(x_n, y_n, z_n) - r.fetch(x_n, y, z_n);
-                c3 = r.fetch(x_n, y, z_n) - r.fetch(x_n, y, z);
-            } else {
-                //rz > rx && rx >= ry
-                c1 = r.fetch(x_n, y, z_n) - r.fetch(x, y, z_n);
-                c2 = r.fetch(x_n, y_n, z_n) - r.fetch(x_n, y, z_n);
-                c3 = r.fetch(x, y, z_n) - c0;
-            }
-        } else if rx >= rz {
-            //ry > rx && rx >= rz
-            c1 = r.fetch(x_n, y_n, z) - r.fetch(x, y_n, z);
-            c2 = r.fetch(x, y_n, z) - c0;
-            c3 = r.fetch(x_n, y_n, z_n) - r.fetch(x_n, y_n, z);
-        } else if ry >= rz {
-            //ry >= rz && rz > rx
-            c1 = r.fetch(x_n, y_n, z_n) - r.fetch(x, y_n, z_n);
-            c2 = r.fetch(x, y_n, z) - c0;
-            c3 = r.fetch(x, y_n, z_n) - r.fetch(x, y_n, z);
-        } else {
-            //rz > ry && ry > rx
-            c1 = r.fetch(x_n, y_n, z_n) - r.fetch(x, y_n, z_n);
-            c2 = r.fetch(x, y_n, z_n) - r.fetch(x, y, z_n);
-            c3 = r.fetch(x, y, z_n) - c0;
-        }
-        let s0 = c0.mla(c1, SseVector::from(rx));
-        let s1 = s0.mla(c2, SseVector::from(ry));
-        s1.mla(c3, SseVector::from(rz))
+        // Walk the tetrahedron along axes ordered by descending weight;
+        // the four vertices are picked with selects instead of branching.
+        let c0 = r.fetch_at(base);
+        let ca = r.fetch_at(base + o_max);
+        let cb = r.fetch_at(base + (ox + oy + oz) - o_min);
+        let c7 = r.fetch_at(base + (ox + oy + oz));
+
+        let s0 = c0.mla(ca - c0, SseVector::from(w_max));
+        let s1 = s0.mla(cb - ca, SseVector::from(w_mid));
+        s1.mla(c7 - cb, SseVector::from(w_min))
     }
 }
 
@@ -207,7 +246,7 @@ macro_rules! define_inter_sse {
                 in_r: U,
                 in_g: U,
                 in_b: U,
-                lut: &[BarycentricWeight<f32>; BINS],
+                lut: &[PackedWeightF32; BINS],
             ) -> SseVector {
                 unsafe {
                     self.interpolate(
@@ -216,6 +255,30 @@ macro_rules! define_inter_sse {
                         in_b,
                         lut,
                         TetrahedralSseFetchVector::<GRID_SIZE> { cube: table },
+                    )
+                }
+            }
+        }
+
+        impl<const GRID_SIZE: usize, const BINS: usize, U: AsPrimitive<usize>>
+            SseMdInterpolationKInner<BINS, U> for $interpolator<GRID_SIZE>
+        {
+            #[inline(always)]
+            fn inter3_sse_k_inner(
+                &self,
+                table: &[SseAlignedF32],
+                in_r: U,
+                in_g: U,
+                in_b: U,
+                lut: &[PackedWeightF32; BINS],
+            ) -> SseVector {
+                unsafe {
+                    self.interpolate(
+                        in_r,
+                        in_g,
+                        in_b,
+                        lut,
+                        KInnerSseFetchVector::<GRID_SIZE> { cube: table },
                     )
                 }
             }
@@ -239,59 +302,26 @@ impl<const GRID_SIZE: usize> PyramidalSse<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
+        lut: &[PackedWeightF32; BINS],
         r: impl Fetcher<SseVector>,
     ) -> SseVector {
-        let (x, y, z, x_n, y_n, z_n, dr, dg, db) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, dr, dg, db) = load_packed_weights(lut, in_r, in_g, in_b);
 
-        let c0 = r.fetch(x, y, z);
+        let (base, ox, oy, oz) = scale_offsets(r.stride(), clamped_offsets::<GRID_SIZE>(x, y, z));
+        let (w_m, w_p, w_q, o_p, o_q) = pyramid_select(dr, dg, db, ox, oy, oz);
 
-        if dr > db && dg > db {
-            let x0 = r.fetch(x_n, y_n, z_n);
-            let x1 = r.fetch(x_n, y_n, z);
-            let x2 = r.fetch(x_n, y, z);
-            let x3 = r.fetch(x, y_n, z);
+        // The base of the pyramid is always the face of the two selected axes at the cell origin,
+        // the apex is the far corner; vertices are picked with selects instead of branching.
+        let c0 = r.fetch_at(base);
+        let cp = r.fetch_at(base + o_p);
+        let cq = r.fetch_at(base + o_q);
+        let cpq = r.fetch_at(base + o_p + o_q);
+        let c7 = r.fetch_at(base + (ox + oy + oz));
 
-            let c1 = x0 - x1;
-            let c2 = x2 - c0;
-            let c3 = x3 - c0;
-            let c4 = c0 - x3 - x2 + x1;
-
-            let s0 = c0.mla(c1, SseVector::from(db));
-            let s1 = s0.mla(c2, SseVector::from(dr));
-            let s2 = s1.mla(c3, SseVector::from(dg));
-            s2.mla(c4, SseVector::from(dr * dg))
-        } else if db > dr && dg > dr {
-            let x0 = r.fetch(x, y, z_n);
-            let x1 = r.fetch(x_n, y_n, z_n);
-            let x2 = r.fetch(x, y_n, z_n);
-            let x3 = r.fetch(x, y_n, z);
-
-            let c1 = x0 - c0;
-            let c2 = x1 - x2;
-            let c3 = x3 - c0;
-            let c4 = c0 - x3 - x0 + x2;
-
-            let s0 = c0.mla(c1, SseVector::from(db));
-            let s1 = s0.mla(c2, SseVector::from(dr));
-            let s2 = s1.mla(c3, SseVector::from(dg));
-            s2.mla(c4, SseVector::from(dg * db))
-        } else {
-            let x0 = r.fetch(x, y, z_n);
-            let x1 = r.fetch(x_n, y, z);
-            let x2 = r.fetch(x_n, y, z_n);
-            let x3 = r.fetch(x_n, y_n, z_n);
-
-            let c1 = x0 - c0;
-            let c2 = x1 - c0;
-            let c3 = x3 - x2;
-            let c4 = c0 - x1 - x0 + x2;
-
-            let s0 = c0.mla(c1, SseVector::from(db));
-            let s1 = s0.mla(c2, SseVector::from(dr));
-            let s2 = s1.mla(c3, SseVector::from(dg));
-            s2.mla(c4, SseVector::from(db * dr))
-        }
+        let s0 = c0.mla(c7 - cpq, SseVector::from(w_m));
+        let s1 = s0.mla(cp - c0, SseVector::from(w_p));
+        let s2 = s1.mla(cq - c0, SseVector::from(w_q));
+        s2.mla(c0 - cq - cp + cpq, SseVector::from(w_p * w_q))
     }
 }
 
@@ -303,50 +333,28 @@ impl<const GRID_SIZE: usize> PrismaticSse<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
+        lut: &[PackedWeightF32; BINS],
         r: impl Fetcher<SseVector>,
     ) -> SseVector {
-        let (x, y, z, x_n, y_n, z_n, dr, dg, db) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, dr, dg, db) = load_packed_weights(lut, in_r, in_g, in_b);
 
-        let c0 = r.fetch(x, y, z);
+        let (base, ox, oy, oz) = scale_offsets(r.stride(), tetra_offsets::<GRID_SIZE>(x, y, z));
+        let (w_hi, w_lo, o_hi) = prism_select(dr, db, ox, oz);
 
-        if db > dr {
-            let x0 = r.fetch(x, y, z_n);
-            let x1 = r.fetch(x_n, y, z_n);
-            let x2 = r.fetch(x, y_n, z);
-            let x3 = r.fetch(x, y_n, z_n);
-            let x4 = r.fetch(x_n, y_n, z_n);
+        // The prism is walked first along the greater of red and blue, then along the other;
+        // vertices are picked with selects instead of branching.
+        let c0 = r.fetch_at(base);
+        let ch = r.fetch_at(base + o_hi);
+        let c5 = r.fetch_at(base + (ox + oz));
+        let cg = r.fetch_at(base + oy);
+        let chg = r.fetch_at(base + o_hi + oy);
+        let c7 = r.fetch_at(base + (ox + oy + oz));
 
-            let c1 = x0 - c0;
-            let c2 = x1 - x0;
-            let c3 = x2 - c0;
-            let c4 = c0 - x2 - x0 + x3;
-            let c5 = x0 - x3 - x1 + x4;
-
-            let s0 = c0.mla(c1, SseVector::from(db));
-            let s1 = s0.mla(c2, SseVector::from(dr));
-            let s2 = s1.mla(c3, SseVector::from(dg));
-            let s3 = s2.mla(c4, SseVector::from(dg * db));
-            s3.mla(c5, SseVector::from(dr * dg))
-        } else {
-            let x0 = r.fetch(x_n, y, z);
-            let x1 = r.fetch(x_n, y, z_n);
-            let x2 = r.fetch(x, y_n, z);
-            let x3 = r.fetch(x_n, y_n, z);
-            let x4 = r.fetch(x_n, y_n, z_n);
-
-            let c1 = x1 - x0;
-            let c2 = x0 - c0;
-            let c3 = x2 - c0;
-            let c4 = x0 - x3 - x1 + x4;
-            let c5 = c0 - x2 - x0 + x3;
-
-            let s0 = c0.mla(c1, SseVector::from(db));
-            let s1 = s0.mla(c2, SseVector::from(dr));
-            let s2 = s1.mla(c3, SseVector::from(dg));
-            let s3 = s2.mla(c4, SseVector::from(dg * db));
-            s3.mla(c5, SseVector::from(dr * dg))
-        }
+        let s0 = c0.mla(ch - c0, SseVector::from(w_hi));
+        let s1 = s0.mla(c5 - ch, SseVector::from(w_lo));
+        let s2 = s1.mla(cg - c0, SseVector::from(dg));
+        let s3 = s2.mla(c0 - cg - ch + chg, SseVector::from(dg * w_hi));
+        s3.mla(ch - chg - c5 + c7, SseVector::from(w_lo * dg))
     }
 }
 
@@ -357,23 +365,25 @@ impl<const GRID_SIZE: usize> TrilinearSse<GRID_SIZE> {
         in_r: U,
         in_g: U,
         in_b: U,
-        lut: &[BarycentricWeight<f32>; BINS],
+        lut: &[PackedWeightF32; BINS],
         r: impl Fetcher<SseVector>,
     ) -> SseVector {
-        let (x, y, z, x_n, y_n, z_n, dr, dg, db) = load_bary_weights(lut, in_r, in_g, in_b);
+        let (x, y, z, _, _, _, dr, dg, db) = load_packed_weights(lut, in_r, in_g, in_b);
+        // the upper nodes are always the next ones, weights are zero at the grid edge
+        let (n, ox, oy, oz) = scale_offsets(r.stride(), tetra_offsets::<GRID_SIZE>(x, y, z));
 
         let w0 = SseVector::from(dr);
         let w1 = SseVector::from(dg);
         let w2 = SseVector::from(db);
 
-        let c000 = r.fetch(x, y, z);
-        let c100 = r.fetch(x_n, y, z);
-        let c010 = r.fetch(x, y_n, z);
-        let c110 = r.fetch(x_n, y_n, z);
-        let c001 = r.fetch(x, y, z_n);
-        let c101 = r.fetch(x_n, y, z_n);
-        let c011 = r.fetch(x, y_n, z_n);
-        let c111 = r.fetch(x_n, y_n, z_n);
+        let c000 = r.fetch_at(n);
+        let c100 = r.fetch_at(n + ox);
+        let c010 = r.fetch_at(n + oy);
+        let c110 = r.fetch_at(n + ox + oy);
+        let c001 = r.fetch_at(n + oz);
+        let c101 = r.fetch_at(n + ox + oz);
+        let c011 = r.fetch_at(n + oy + oz);
+        let c111 = r.fetch_at(n + ox + oy + oz);
 
         let dx = SseVector::from(1.0 - dr);
 

@@ -28,7 +28,7 @@
  */
 #![cfg(feature = "neon_luts")]
 use crate::conversions::LutBarycentricReduction;
-use crate::conversions::interpolator::BarycentricWeight;
+use crate::conversions::interpolator::{PackedWeight, PackedWeightQ0_15};
 use crate::conversions::neon::interpolator_q0_15::*;
 use crate::transform::PointeeSizeExpressible;
 use crate::{CmsError, DataColorSpace, InterpolationMethod, Layout, TransformExecutor};
@@ -49,7 +49,7 @@ pub(crate) struct TransformLut4To3NeonQ0_15<
     pub(crate) _phantom: PhantomData<T>,
     pub(crate) _phantom1: PhantomData<U>,
     pub(crate) interpolation_method: InterpolationMethod,
-    pub(crate) weights: Box<[BarycentricWeight<i16>; BINS]>,
+    pub(crate) weights: Box<[PackedWeightQ0_15; BINS]>,
     pub(crate) color_space: DataColorSpace,
     pub(crate) is_linear: bool,
 }
@@ -77,8 +77,6 @@ where
     ) {
         let cn = Layout::from(LAYOUT);
         let channels = cn.channels();
-        let grid_size = GRID_SIZE as i32;
-        let grid_size3 = grid_size * grid_size * grid_size;
 
         let f_value_scale = vdupq_n_f32(1. / ((1 << 14i32) - 1) as f32);
         let max_value = ((1u32 << BIT_DEPTH) - 1).as_();
@@ -107,21 +105,15 @@ where
                 src[3],
             );
 
-            let k_weights = self.weights[k.as_()];
+            let (w, t) = self.weights[k.as_().min(BINS - 1)].unpack();
+            // both K planes of a node are adjacent
+            let table = &self.lut[w as usize..];
 
-            let w: i32 = k_weights.x;
-            let w_n: i32 = k_weights.x_n;
-            let t: i16 = k_weights.w;
-
-            let table1 = &self.lut[(w * grid_size3) as usize..];
-            let table2 = &self.lut[(w_n * grid_size3) as usize..];
-
-            let (a0, b0) = R::inter3_neon(table1, table2, c, m, y, &self.weights);
+            let (a0, b0) = R::inter3_neon(table, c, m, y, &self.weights);
             let (a0, b0) = (a0.v, b0.v);
 
             let t0 = vdup_n_s16(t);
-            let hp = vqrdmlsh_s16(a0, a0, t0);
-            let mut v = vqrdmlah_s16(hp, b0, t0);
+            let mut v = vqrdmlah_s16(a0, vqsub_s16(b0, a0), t0);
 
             if T::FINITE {
                 v = vmax_s16(v, vdup_n_s16(0));

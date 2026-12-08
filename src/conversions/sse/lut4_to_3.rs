@@ -28,9 +28,11 @@
  */
 #![cfg(feature = "sse_luts")]
 use crate::conversions::LutBarycentricReduction;
-use crate::conversions::interpolator::BarycentricWeight;
+use crate::conversions::interpolator::{
+    BarycentricWeight, PackedWeight, PackedWeightF32, PackedWeightQ0_15, assert_k_inner_lut,
+    collect_k_inner, pack_weights, pack_weights_f32,
+};
 use crate::conversions::lut_transforms::{Grid4x3, Lut4x3Factory};
-use crate::conversions::sse::assert_barycentric_lut_size_precondition;
 use crate::conversions::sse::interpolator::*;
 use crate::conversions::sse::interpolator_q0_15::SseAlignedI16x4;
 use crate::conversions::sse::lut4_to_3_q0_15::TransformLut4To3SseQ0_15;
@@ -60,7 +62,7 @@ struct TransformLut4To3Sse<
     _phantom: PhantomData<T>,
     _phantom1: PhantomData<U>,
     interpolation_method: InterpolationMethod,
-    weights: Box<[BarycentricWeight<f32>; BINS]>,
+    weights: Box<[PackedWeightF32; BINS]>,
     color_space: DataColorSpace,
     is_linear: bool,
 }
@@ -84,12 +86,10 @@ where
         &self,
         src: &[T],
         dst: &mut [T],
-        interpolator: impl SseMdInterpolation<BINS, U>,
+        interpolator: impl SseMdInterpolationKInner<BINS, U>,
     ) {
         let cn = Layout::from(LAYOUT);
         let channels = cn.channels();
-        let grid_size = GRID_SIZE as i32;
-        let grid_size3 = grid_size * grid_size * grid_size;
 
         let value_scale = _mm_set1_ps(((1 << BIT_DEPTH) - 1) as f32);
         let max_value = ((1 << BIT_DEPTH) - 1u32).as_();
@@ -113,17 +113,16 @@ where
                 src[3],
             );
 
-            let k_weights = self.weights[k.as_()];
+            let (w, t) = self.weights[k.as_().min(BINS - 1)].unpack();
+            // both K planes of a node are adjacent
+            let table = &self.lut[w as usize..];
 
-            let w: i32 = k_weights.x;
-            let w_n: i32 = k_weights.x_n;
-            let t: f32 = k_weights.w;
-
-            let table1 = &self.lut[(w * grid_size3) as usize..];
-            let table2 = &self.lut[(w_n * grid_size3) as usize..];
-
-            let a0 = interpolator.inter3_sse(table1, c, m, y, &self.weights).v;
-            let b0 = interpolator.inter3_sse(table2, c, m, y, &self.weights).v;
+            let a0 = interpolator
+                .inter3_sse_k_inner(table, c, m, y, &self.weights)
+                .v;
+            let b0 = interpolator
+                .inter3_sse_k_inner(&table[1..], c, m, y, &self.weights)
+                .v;
 
             if T::FINITE {
                 let t0 = _mm_set1_ps(t);
@@ -243,7 +242,7 @@ impl Lut4x3Factory for SseLut4x3Factory {
     {
         if T::FINITE && options.prefer_fixed_point && BIT_DEPTH < 16 {
             let q = ((1i32 << BIT_DEPTH) - 1) as f32;
-            let lut = lut.collect(|x| {
+            let lut = collect_k_inner::<_, GRID_SIZE>(lut, |x| {
                 SseAlignedI16x4([
                     (x[0] * q).round() as i16,
                     (x[1] * q).round() as i16,
@@ -251,10 +250,15 @@ impl Lut4x3Factory for SseLut4x3Factory {
                     0,
                 ])
             })?;
+            assert_k_inner_lut::<GRID_SIZE>(lut.len());
             return Ok(match options.barycentric_weight_scale {
                 BarycentricWeightScale::Low => {
                     let bins = BarycentricWeight::<i16>::create_ranged_256::<GRID_SIZE>();
-                    assert_barycentric_lut_size_precondition::<i16, GRID_SIZE>(bins.as_slice());
+                    let bins = pack_weights::<PackedWeightQ0_15, GRID_SIZE, _>(
+                        &bins,
+                        lut.len(),
+                        GRID_SIZE,
+                    );
                     Arc::new(TransformLut4To3SseQ0_15::<
                         T,
                         u8,
@@ -276,7 +280,11 @@ impl Lut4x3Factory for SseLut4x3Factory {
                 #[cfg(feature = "options")]
                 BarycentricWeightScale::High => {
                     let bins = BarycentricWeight::<i16>::create_binned::<GRID_SIZE, BINS>();
-                    assert_barycentric_lut_size_precondition::<i16, GRID_SIZE>(bins.as_slice());
+                    let bins = pack_weights::<PackedWeightQ0_15, GRID_SIZE, _>(
+                        &bins,
+                        lut.len(),
+                        GRID_SIZE,
+                    );
                     Arc::new(TransformLut4To3SseQ0_15::<
                         T,
                         u16,
@@ -297,11 +305,18 @@ impl Lut4x3Factory for SseLut4x3Factory {
                 }
             });
         }
-        let lut = lut.collect(|x| SseAlignedF32([x[0], x[1], x[2], 0f32]))?;
+        let lut =
+            collect_k_inner::<_, GRID_SIZE>(lut, |x| SseAlignedF32([x[0], x[1], x[2], 0f32]))?;
+        assert_k_inner_lut::<GRID_SIZE>(lut.len());
         Ok(match options.barycentric_weight_scale {
             BarycentricWeightScale::Low => {
                 let bins = BarycentricWeight::<f32>::create_ranged_256::<GRID_SIZE>();
-                assert_barycentric_lut_size_precondition::<f32, GRID_SIZE>(bins.as_slice());
+                let bins = pack_weights_f32::<GRID_SIZE, _>(
+                    &bins,
+                    lut.len(),
+                    GRID_SIZE,
+                    options.interpolation_method,
+                );
                 Arc::new(
                     TransformLut4To3Sse::<T, u8, LAYOUT, GRID_SIZE, BIT_DEPTH, 256, 256> {
                         lut,
@@ -317,7 +332,12 @@ impl Lut4x3Factory for SseLut4x3Factory {
             #[cfg(feature = "options")]
             BarycentricWeightScale::High => {
                 let bins = BarycentricWeight::<f32>::create_binned::<GRID_SIZE, BINS>();
-                assert_barycentric_lut_size_precondition::<f32, GRID_SIZE>(bins.as_slice());
+                let bins = pack_weights_f32::<GRID_SIZE, _>(
+                    &bins,
+                    lut.len(),
+                    GRID_SIZE,
+                    options.interpolation_method,
+                );
                 Arc::new(
                     TransformLut4To3Sse::<T, u16, LAYOUT, GRID_SIZE, BIT_DEPTH, BINS, BINS> {
                         lut,
