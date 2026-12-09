@@ -31,17 +31,33 @@ use crate::{CmsError, DataColorSpace, Layout, PointeeSizeExpressible};
 use num_traits::AsPrimitive;
 use std::marker::PhantomData;
 
+/// Returns the index of the alpha channel for the layout and colour space, if it has one.
+///
+/// A 4-channel layout carries alpha only for 3-channel colour spaces. For CMYK and
+/// other 4-ink colour spaces `Layout::Rgba` is plain ink data, and its fourth channel
+/// (e.g. K) must never be read or written as alpha.
+pub(crate) fn alpha_channel_index(layout: Layout, color_space: DataColorSpace) -> Option<usize> {
+    match layout {
+        Layout::Rgba if color_space.is_three_channels() => Some(3),
+        Layout::GrayAlpha if color_space == DataColorSpace::Gray => Some(1),
+        _ => None,
+    }
+}
+
+/// Writes an opaque alpha when the source has no alpha channel.
 pub(crate) struct InjectAlphaStage<I> {
-    pub(crate) dst_layout: Layout,
-    pub(crate) target_color_space: DataColorSpace,
+    pub(crate) dst_channels: usize,
+    pub(crate) dst_alpha: usize,
     pub(crate) _phantom: PhantomData<I>,
     pub(crate) bit_depth: usize,
 }
 
+/// Copies alpha from the source into the destination.
 pub(crate) struct CopyAlphaStage<I> {
-    pub(crate) src_layout: Layout,
-    pub(crate) dst_layout: Layout,
-    pub(crate) target_color_space: DataColorSpace,
+    pub(crate) src_channels: usize,
+    pub(crate) src_alpha: usize,
+    pub(crate) dst_channels: usize,
+    pub(crate) dst_alpha: usize,
     pub(crate) _phantom: PhantomData<I>,
 }
 
@@ -57,16 +73,8 @@ where
             1.0
         })
         .as_();
-        if self.dst_layout == Layout::Rgba && self.target_color_space == DataColorSpace::Rgb {
-            for dst in dst.chunks_exact_mut(self.dst_layout.channels()) {
-                dst[3] = norm_value;
-            }
-        } else if self.dst_layout == Layout::GrayAlpha
-            && self.target_color_space == DataColorSpace::Gray
-        {
-            for dst in dst.chunks_exact_mut(self.dst_layout.channels()) {
-                dst[1] = norm_value;
-            }
+        for dst in dst.chunks_exact_mut(self.dst_channels) {
+            dst[self.dst_alpha] = norm_value;
         }
         Ok(())
     }
@@ -78,40 +86,11 @@ where
     f32: AsPrimitive<T>,
 {
     fn finalize(&self, src: &[T], dst: &mut [T]) -> Result<(), CmsError> {
-        if self.dst_layout == Layout::Rgba && self.target_color_space == DataColorSpace::Rgb {
-            if self.src_layout == Layout::Rgba {
-                for (src, dst) in src
-                    .chunks_exact(self.src_layout.channels())
-                    .zip(dst.chunks_exact_mut(self.dst_layout.channels()))
-                {
-                    dst[3] = src[3];
-                }
-            } else if self.src_layout == Layout::GrayAlpha {
-                for (src, dst) in src
-                    .chunks_exact(self.src_layout.channels())
-                    .zip(dst.chunks_exact_mut(self.dst_layout.channels()))
-                {
-                    dst[3] = src[1];
-                }
-            }
-        } else if self.dst_layout == Layout::GrayAlpha
-            && self.target_color_space == DataColorSpace::Gray
+        for (src, dst) in src
+            .chunks_exact(self.src_channels)
+            .zip(dst.chunks_exact_mut(self.dst_channels))
         {
-            if self.src_layout == Layout::Rgba {
-                for (src, dst) in src
-                    .chunks_exact(self.src_layout.channels())
-                    .zip(dst.chunks_exact_mut(self.dst_layout.channels()))
-                {
-                    dst[1] = src[3];
-                }
-            } else if self.src_layout == Layout::GrayAlpha {
-                for (src, dst) in src
-                    .chunks_exact(self.src_layout.channels())
-                    .zip(dst.chunks_exact_mut(self.dst_layout.channels()))
-                {
-                    dst[1] = src[1];
-                }
-            }
+            dst[self.dst_alpha] = src[self.src_alpha];
         }
         Ok(())
     }

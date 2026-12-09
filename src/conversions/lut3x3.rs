@@ -50,7 +50,6 @@ struct Lut3x3 {
 }
 
 #[cfg(feature = "any_to_any")]
-#[derive(Default)]
 struct KatanaLut3x3<T: Copy + Default> {
     matrix: Matrix3f,
     has_matrix: bool,
@@ -60,6 +59,9 @@ struct KatanaLut3x3<T: Copy + Default> {
     gamma: [Vec<f32>; 3],
     interpolation_method: InterpolationMethod,
     pcs: DataColorSpace,
+    /// Layout of the device side: the source for an input stage, the destination for an output stage.
+    /// `Layout::Rgba` carries alpha in the 4th channel, which the LUT does not process.
+    layout: Layout,
     _phantom: std::marker::PhantomData<T>,
     bit_depth: usize,
 }
@@ -166,6 +168,7 @@ pub(crate) fn create_lut3x3(
 pub(crate) fn katana_input_stage_lut_3x3<
     T: Copy + Default + AsPrimitive<f32> + PointeeSizeExpressible + Send + Sync,
 >(
+    src_layout: Layout,
     lut: &LutDataType,
     options: TransformOptions,
     input_color_space: DataColorSpace,
@@ -178,6 +181,9 @@ where
     if lut.num_input_channels != 3 || lut.num_output_channels != 3 {
         return Err(CmsError::UnsupportedProfileConnection);
     }
+    if src_layout != Layout::Rgb && src_layout != Layout::Rgba {
+        return Err(CmsError::InvalidLayout);
+    }
     let lut = make_lut_3x3(lut, options, input_color_space, is_input_pcs)?;
 
     let transform = KatanaLut3x3::<T> {
@@ -189,6 +195,7 @@ where
         clut: lut.clut,
         grid_size: lut.grid_size,
         pcs: input_color_space,
+        layout: src_layout,
         _phantom: std::marker::PhantomData,
         bit_depth,
     };
@@ -200,6 +207,7 @@ where
 pub(crate) fn katana_output_stage_lut_3x3<
     T: Copy + Default + AsPrimitive<f32> + PointeeSizeExpressible + Send + Sync,
 >(
+    dst_layout: Layout,
     lut: &LutDataType,
     options: TransformOptions,
     pcs: DataColorSpace,
@@ -208,6 +216,12 @@ pub(crate) fn katana_output_stage_lut_3x3<
 where
     f32: AsPrimitive<T>,
 {
+    if lut.num_input_channels != 3 || lut.num_output_channels != 3 {
+        return Err(CmsError::UnsupportedProfileConnection);
+    }
+    if dst_layout != Layout::Rgb && dst_layout != Layout::Rgba {
+        return Err(CmsError::InvalidLayout);
+    }
     let lut = make_lut_3x3(lut, options, pcs, true)?;
 
     let transform = KatanaLut3x3::<T> {
@@ -219,6 +233,7 @@ where
         clut: lut.clut,
         grid_size: lut.grid_size,
         pcs,
+        layout: dst_layout,
         _phantom: std::marker::PhantomData,
         bit_depth,
     };
@@ -321,18 +336,35 @@ where
         input: &[T],
         fetch: Fetch,
     ) -> Result<Vec<f32>, CmsError> {
-        if !input.len().is_multiple_of(3) {
-            return Err(CmsError::LaneMultipleOfChannels);
-        }
-        if self.has_matrix {
-            self.to_pcs_loop::<Fetch, true>(input, &fetch)
-        } else {
-            self.to_pcs_loop::<Fetch, false>(input, &fetch)
+        match self.layout {
+            Layout::Rgb => self.to_pcs_layout::<Fetch, 3>(input, &fetch),
+            Layout::Rgba => self.to_pcs_layout::<Fetch, 4>(input, &fetch),
+            _ => Err(CmsError::InvalidLayout),
         }
     }
 
     #[inline(always)]
-    fn to_pcs_loop<Fetch: Fn(f32, f32, f32) -> Vector3f, const HAS_MATRIX: bool>(
+    fn to_pcs_layout<Fetch: Fn(f32, f32, f32) -> Vector3f, const CN: usize>(
+        &self,
+        input: &[T],
+        fetch: &Fetch,
+    ) -> Result<Vec<f32>, CmsError> {
+        if !input.len().is_multiple_of(CN) {
+            return Err(CmsError::LaneMultipleOfChannels);
+        }
+        if self.has_matrix {
+            self.to_pcs_loop::<Fetch, true, CN>(input, fetch)
+        } else {
+            self.to_pcs_loop::<Fetch, false, CN>(input, fetch)
+        }
+    }
+
+    #[inline(always)]
+    fn to_pcs_loop<
+        Fetch: Fn(f32, f32, f32) -> Vector3f,
+        const HAS_MATRIX: bool,
+        const CN: usize,
+    >(
         &self,
         input: &[T],
         fetch: &Fetch,
@@ -342,7 +374,7 @@ where
         } else {
             1.0
         };
-        let mut dst = try_vec![0.; input.len()];
+        let mut dst = try_vec![0.; input.len() / CN * 3];
         let linearization_0 = &self.input[0];
         let linearization_1 = &self.input[1];
         let linearization_2 = &self.input[2];
@@ -350,7 +382,7 @@ where
             .as_chunks_mut::<3>()
             .0
             .iter_mut()
-            .zip(input.as_chunks::<3>().0.iter())
+            .zip(input.as_chunks::<CN>().0.iter())
         {
             let mut input = Vector3f {
                 v: [
@@ -385,24 +417,42 @@ where
         dst: &mut [T],
         fetch: Fetch,
     ) -> Result<(), CmsError> {
-        if !src.len().is_multiple_of(3) {
-            return Err(CmsError::LaneMultipleOfChannels);
-        }
-        if !dst.len().is_multiple_of(3) {
-            return Err(CmsError::LaneMultipleOfChannels);
-        }
-        if dst.len() != src.len() {
-            return Err(CmsError::LaneSizeMismatch);
-        }
-        if self.has_matrix {
-            self.to_output_loop::<Fetch, true>(src, dst, &fetch)
-        } else {
-            self.to_output_loop::<Fetch, false>(src, dst, &fetch)
+        match self.layout {
+            Layout::Rgb => self.to_output_layout::<Fetch, 3>(src, dst, &fetch),
+            Layout::Rgba => self.to_output_layout::<Fetch, 4>(src, dst, &fetch),
+            _ => Err(CmsError::InvalidLayout),
         }
     }
 
     #[inline(always)]
-    fn to_output_loop<Fetch: Fn(f32, f32, f32) -> Vector3f, const HAS_MATRIX: bool>(
+    fn to_output_layout<Fetch: Fn(f32, f32, f32) -> Vector3f, const CN: usize>(
+        &self,
+        src: &[f32],
+        dst: &mut [T],
+        fetch: &Fetch,
+    ) -> Result<(), CmsError> {
+        if !src.len().is_multiple_of(3) {
+            return Err(CmsError::LaneMultipleOfChannels);
+        }
+        if !dst.len().is_multiple_of(CN) {
+            return Err(CmsError::LaneMultipleOfChannels);
+        }
+        if dst.len() / CN != src.len() / 3 {
+            return Err(CmsError::LaneSizeMismatch);
+        }
+        if self.has_matrix {
+            self.to_output_loop::<Fetch, true, CN>(src, dst, fetch)
+        } else {
+            self.to_output_loop::<Fetch, false, CN>(src, dst, fetch)
+        }
+    }
+
+    #[inline(always)]
+    fn to_output_loop<
+        Fetch: Fn(f32, f32, f32) -> Vector3f,
+        const HAS_MATRIX: bool,
+        const CN: usize,
+    >(
         &self,
         src: &[f32],
         dst: &mut [T],
@@ -418,7 +468,7 @@ where
         let linearization_1 = &self.input[1];
         let linearization_2 = &self.input[2];
         for (dest, src) in dst
-            .as_chunks_mut::<3>()
+            .as_chunks_mut::<CN>()
             .0
             .iter_mut()
             .zip(src.as_chunks::<3>().0.iter())
@@ -453,6 +503,10 @@ where
                 dest[0] = pcs_x.as_();
                 dest[1] = pcs_y.as_();
                 dest[2] = pcs_z.as_();
+            }
+            if CN == 4 {
+                // Opaque by default; the alpha finalizer copies the source alpha when it has one.
+                dest[3] = norm_value.as_();
             }
         }
         Ok(())
@@ -688,6 +742,7 @@ mod tests {
 
         // katana_output_stage_lut_3x3 has is_input_pcs = true -> matrix MUST be applied
         let output_stage = katana_output_stage_lut_3x3::<f32>(
+            Layout::Rgb,
             &lut_data,
             TransformOptions::default(),
             DataColorSpace::Xyz,
@@ -714,6 +769,7 @@ mod tests {
 
         // katana_input_stage_lut_3x3 has is_input_pcs = false -> matrix must NOT be applied
         let input_stage = katana_input_stage_lut_3x3::<f32>(
+            Layout::Rgb,
             &lut_data,
             TransformOptions::default(),
             DataColorSpace::Xyz,

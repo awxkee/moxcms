@@ -31,8 +31,9 @@ use crate::mlaf::mlaf;
 use crate::safe_math::SafeMul;
 use crate::trc::lut_interp_linear_float;
 use crate::{
-    CmsError, Cube, DataColorSpace, InterpolationMethod, LutMultidimensionalType, MalformedSize,
-    Matrix3d, Matrix3f, PointeeSizeExpressible, TransformOptions, Vector3d, Vector3f,
+    CmsError, Cube, DataColorSpace, InterpolationMethod, Layout, LutMultidimensionalType,
+    MalformedSize, Matrix3d, Matrix3f, PointeeSizeExpressible, TransformOptions, Vector3d,
+    Vector3f,
 };
 use num_traits::AsPrimitive;
 use std::marker::PhantomData;
@@ -56,6 +57,9 @@ struct Multidimensional3x3<
     options: TransformOptions,
     pcs: DataColorSpace,
     grid_size: [u8; 3],
+    /// Layout of the device side: the source for `to_pcs`, the destination for `to_output`.
+    /// `Layout::Rgba` carries alpha in the 4th channel, which the LUT does not process.
+    layout: Layout,
     _phantom: PhantomData<T>,
     bit_depth: usize,
 }
@@ -97,7 +101,7 @@ impl<T: Copy + Default + AsPrimitive<f32> + PointeeSizeExpressible + Send + Sync
         }
     }
 
-    fn to_pcs_impl<Fetch: Fn(f32, f32, f32) -> Vector3f>(
+    fn to_pcs_impl<Fetch: Fn(f32, f32, f32) -> Vector3f, const CN: usize>(
         &self,
         input: &[T],
         dst: &mut [f32],
@@ -123,7 +127,7 @@ impl<T: Copy + Default + AsPrimitive<f32> + PointeeSizeExpressible + Send + Sync
                 let curve1 = &a_curves[1];
                 let curve2 = &a_curves[2];
                 for (src, dst) in input
-                    .as_chunks::<3>()
+                    .as_chunks::<CN>()
                     .0
                     .iter()
                     .zip(dst.as_chunks_mut::<3>().0.iter_mut())
@@ -138,7 +142,7 @@ impl<T: Copy + Default + AsPrimitive<f32> + PointeeSizeExpressible + Send + Sync
                 }
             } else {
                 for (src, dst) in input
-                    .as_chunks::<3>()
+                    .as_chunks::<CN>()
                     .0
                     .iter()
                     .zip(dst.as_chunks_mut::<3>().0.iter_mut())
@@ -150,7 +154,7 @@ impl<T: Copy + Default + AsPrimitive<f32> + PointeeSizeExpressible + Send + Sync
             }
         } else {
             for (src, dst) in input
-                .as_chunks::<3>()
+                .as_chunks::<CN>()
                 .0
                 .iter()
                 .zip(dst.as_chunks_mut::<3>().0.iter_mut())
@@ -181,30 +185,46 @@ impl<T: Copy + Default + AsPrimitive<f32> + PointeeSizeExpressible + Send + Sync
     KatanaInitialStage<f32, T> for Multidimensional3x3<T>
 {
     fn to_pcs(&self, input: &[T]) -> Result<Vec<f32>, CmsError> {
-        if !input.len().is_multiple_of(3) {
+        match self.layout {
+            Layout::Rgb => self.to_pcs_layout::<3>(input),
+            Layout::Rgba => self.to_pcs_layout::<4>(input),
+            _ => Err(CmsError::InvalidLayout),
+        }
+    }
+}
+
+impl<T: Copy + Default + AsPrimitive<f32> + PointeeSizeExpressible + Send + Sync>
+    Multidimensional3x3<T>
+{
+    fn to_pcs_layout<const CN: usize>(&self, input: &[T]) -> Result<Vec<f32>, CmsError> {
+        if !input.len().is_multiple_of(CN) {
             return Err(CmsError::LaneMultipleOfChannels);
         }
         let fixed_new_clut = Vec::new();
         let new_clut = self.clut.as_ref().unwrap_or(&fixed_new_clut);
         let lut = Cube::new_cube(new_clut, self.grid_size, 3)?;
 
-        let mut new_dst = vec![0f32; input.len()];
+        let mut new_dst = vec![0f32; input.len() / CN * 3];
 
         match self.options.interpolation_method {
             #[cfg(feature = "options")]
             InterpolationMethod::Tetrahedral => {
-                self.to_pcs_impl(input, &mut new_dst, |x, y, z| lut.tetra_vec3(x, y, z))?;
+                self.to_pcs_impl::<_, CN>(input, &mut new_dst, |x, y, z| lut.tetra_vec3(x, y, z))?;
             }
             #[cfg(feature = "options")]
             InterpolationMethod::Pyramid => {
-                self.to_pcs_impl(input, &mut new_dst, |x, y, z| lut.pyramid_vec3(x, y, z))?;
+                self.to_pcs_impl::<_, CN>(input, &mut new_dst, |x, y, z| {
+                    lut.pyramid_vec3(x, y, z)
+                })?;
             }
             #[cfg(feature = "options")]
             InterpolationMethod::Prism => {
-                self.to_pcs_impl(input, &mut new_dst, |x, y, z| lut.prism_vec3(x, y, z))?;
+                self.to_pcs_impl::<_, CN>(input, &mut new_dst, |x, y, z| lut.prism_vec3(x, y, z))?;
             }
             InterpolationMethod::Linear => {
-                self.to_pcs_impl(input, &mut new_dst, |x, y, z| lut.trilinear_vec3(x, y, z))?;
+                self.to_pcs_impl::<_, CN>(input, &mut new_dst, |x, y, z| {
+                    lut.trilinear_vec3(x, y, z)
+                })?;
             }
         }
         Ok(new_dst)
@@ -216,7 +236,7 @@ impl<T: Copy + Default + AsPrimitive<f32> + PointeeSizeExpressible + Send + Sync
 where
     f32: AsPrimitive<T>,
 {
-    fn to_output_impl<Fetch: Fn(f32, f32, f32) -> Vector3f>(
+    fn to_output_impl<Fetch: Fn(f32, f32, f32) -> Vector3f, const CN: usize>(
         &self,
         src: &mut [f32],
         dst: &mut [T],
@@ -253,7 +273,7 @@ where
                     .as_chunks::<3>()
                     .0
                     .iter()
-                    .zip(dst.as_chunks_mut::<3>().0.iter_mut())
+                    .zip(dst.as_chunks_mut::<CN>().0.iter_mut())
                 {
                     let b0 = lut_interp_linear_float(src[0], curve0);
                     let b1 = lut_interp_linear_float(src[1], curve1);
@@ -286,7 +306,7 @@ where
                     .as_chunks::<3>()
                     .0
                     .iter()
-                    .zip(dst.as_chunks_mut::<3>().0.iter_mut())
+                    .zip(dst.as_chunks_mut::<CN>().0.iter_mut())
                 {
                     if T::FINITE {
                         dst[0] = (src[0] * norm_value).round().max(0.0).min(norm_value).as_();
@@ -304,7 +324,7 @@ where
                 .as_chunks::<3>()
                 .0
                 .iter()
-                .zip(dst.as_chunks_mut::<3>().0.iter_mut())
+                .zip(dst.as_chunks_mut::<CN>().0.iter_mut())
             {
                 if T::FINITE {
                     dst[0] = (src[0] * norm_value).round().max(0.0).min(norm_value).as_();
@@ -318,6 +338,14 @@ where
             }
         }
 
+        if CN == 4 {
+            // Opaque by default; the alpha finalizer copies the source alpha when it has one.
+            let alpha: T = norm_value.as_();
+            for dst in dst.as_chunks_mut::<CN>().0.iter_mut() {
+                dst[3] = alpha;
+            }
+        }
+
         Ok(())
     }
 }
@@ -328,13 +356,31 @@ where
     f32: AsPrimitive<T>,
 {
     fn to_output(&self, src: &mut [f32], dst: &mut [T]) -> Result<(), CmsError> {
+        match self.layout {
+            Layout::Rgb => self.to_output_layout::<3>(src, dst),
+            Layout::Rgba => self.to_output_layout::<4>(src, dst),
+            _ => Err(CmsError::InvalidLayout),
+        }
+    }
+}
+
+impl<T: Copy + Default + AsPrimitive<f32> + PointeeSizeExpressible + Send + Sync>
+    Multidimensional3x3<T>
+where
+    f32: AsPrimitive<T>,
+{
+    fn to_output_layout<const CN: usize>(
+        &self,
+        src: &mut [f32],
+        dst: &mut [T],
+    ) -> Result<(), CmsError> {
         if !src.len().is_multiple_of(3) {
             return Err(CmsError::LaneMultipleOfChannels);
         }
-        if !dst.len().is_multiple_of(3) {
+        if !dst.len().is_multiple_of(CN) {
             return Err(CmsError::LaneMultipleOfChannels);
         }
-        if src.len() != dst.len() {
+        if src.len() / 3 != dst.len() / CN {
             return Err(CmsError::LaneSizeMismatch);
         }
         let fixed_new_clut = Vec::new();
@@ -343,24 +389,24 @@ where
 
         // If PCS is LAB then linear interpolation should be used
         if self.pcs == DataColorSpace::Lab || self.pcs == DataColorSpace::Xyz {
-            return self.to_output_impl(src, dst, |x, y, z| lut.trilinear_vec3(x, y, z));
+            return self.to_output_impl::<_, CN>(src, dst, |x, y, z| lut.trilinear_vec3(x, y, z));
         }
 
         match self.options.interpolation_method {
             #[cfg(feature = "options")]
             InterpolationMethod::Tetrahedral => {
-                self.to_output_impl(src, dst, |x, y, z| lut.tetra_vec3(x, y, z))?;
+                self.to_output_impl::<_, CN>(src, dst, |x, y, z| lut.tetra_vec3(x, y, z))?;
             }
             #[cfg(feature = "options")]
             InterpolationMethod::Pyramid => {
-                self.to_output_impl(src, dst, |x, y, z| lut.pyramid_vec3(x, y, z))?;
+                self.to_output_impl::<_, CN>(src, dst, |x, y, z| lut.pyramid_vec3(x, y, z))?;
             }
             #[cfg(feature = "options")]
             InterpolationMethod::Prism => {
-                self.to_output_impl(src, dst, |x, y, z| lut.prism_vec3(x, y, z))?;
+                self.to_output_impl::<_, CN>(src, dst, |x, y, z| lut.prism_vec3(x, y, z))?;
             }
             InterpolationMethod::Linear => {
-                self.to_output_impl(src, dst, |x, y, z| lut.trilinear_vec3(x, y, z))?;
+                self.to_output_impl::<_, CN>(src, dst, |x, y, z| lut.trilinear_vec3(x, y, z))?;
             }
         }
         Ok(())
@@ -370,6 +416,7 @@ where
 fn make_multidimensional_3x3<
     T: Copy + Default + AsPrimitive<f32> + PointeeSizeExpressible + Send + Sync,
 >(
+    layout: Layout,
     mab: &LutMultidimensionalType,
     options: TransformOptions,
     pcs: DataColorSpace,
@@ -381,6 +428,9 @@ fn make_multidimensional_3x3<
     }
     if mab.b_curves.is_empty() || mab.b_curves.len() != 3 {
         return Err(CmsError::InvalidAtoBLut);
+    }
+    if layout != Layout::Rgb && layout != Layout::Rgba {
+        return Err(CmsError::InvalidLayout);
     }
 
     let grid_size = [mab.grid_points[0], mab.grid_points[1], mab.grid_points[2]];
@@ -460,6 +510,7 @@ fn make_multidimensional_3x3<
         pcs,
         grid_size,
         bias,
+        layout,
         _phantom: PhantomData,
         bit_depth,
     };
@@ -470,12 +521,14 @@ fn make_multidimensional_3x3<
 pub(crate) fn multi_dimensional_3x3_to_pcs<
     T: Copy + Default + AsPrimitive<f32> + PointeeSizeExpressible + Send + Sync,
 >(
+    src_layout: Layout,
     mab: &LutMultidimensionalType,
     options: TransformOptions,
     pcs: DataColorSpace,
     bit_depth: usize,
 ) -> Result<Box<dyn KatanaInitialStage<f32, T> + Send + Sync>, CmsError> {
     let transform = make_multidimensional_3x3::<T>(
+        src_layout,
         mab,
         options,
         pcs,
@@ -488,6 +541,7 @@ pub(crate) fn multi_dimensional_3x3_to_pcs<
 pub(crate) fn multi_dimensional_3x3_to_device<
     T: Copy + Default + AsPrimitive<f32> + PointeeSizeExpressible + Send + Sync,
 >(
+    dst_layout: Layout,
     mab: &LutMultidimensionalType,
     options: TransformOptions,
     pcs: DataColorSpace,
@@ -497,6 +551,7 @@ where
     f32: AsPrimitive<T>,
 {
     let transform = make_multidimensional_3x3::<T>(
+        dst_layout,
         mab,
         options,
         pcs,

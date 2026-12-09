@@ -34,8 +34,8 @@ use crate::profile::LutDataType;
 use crate::safe_math::{SafeMul, SafePowi};
 use crate::trc::lut_interp_linear_float;
 use crate::{
-    CmsError, DataColorSpace, Hypercube, InterpolationMethod, MalformedSize,
-    PointeeSizeExpressible, Stage, TransformOptions, Vector3f,
+    CmsError, Hypercube, InterpolationMethod, MalformedSize, PointeeSizeExpressible, Stage,
+    TransformOptions, Vector3f,
 };
 use num_traits::AsPrimitive;
 use std::marker::PhantomData;
@@ -48,7 +48,6 @@ struct Lut4x3 {
     grid_size: u8,
     output: [Vec<f32>; 3],
     interpolation_method: InterpolationMethod,
-    pcs: DataColorSpace,
 }
 
 #[allow(unused)]
@@ -59,7 +58,6 @@ struct KatanaLut4x3<T: Copy + PointeeSizeExpressible + AsPrimitive<f32>> {
     grid_size: u8,
     output: [Vec<f32>; 3],
     interpolation_method: InterpolationMethod,
-    pcs: DataColorSpace,
     _phantom: PhantomData<T>,
     bit_depth: usize,
 }
@@ -208,11 +206,7 @@ impl<T: Copy + PointeeSizeExpressible + AsPrimitive<f32>> KatanaInitialStage<f32
 
 define_lut4_dispatch!(Lut4x3);
 
-fn make_lut_4x3(
-    lut: &LutDataType,
-    options: TransformOptions,
-    pcs: DataColorSpace,
-) -> Result<Lut4x3, CmsError> {
+fn make_lut_4x3(lut: &LutDataType, options: TransformOptions) -> Result<Lut4x3, CmsError> {
     // There is 4 possible cases:
     // - All curves are non-linear
     // - Linearization curves are non-linear, but gamma is linear
@@ -270,7 +264,6 @@ fn make_lut_4x3(
     let transform = Lut4x3 {
         linearization: [lin_curve0, lin_curve1, lin_curve2, lin_curve3],
         interpolation_method: options.interpolation_method,
-        pcs,
         clut: clut_table,
         grid_size: lut.num_clut_grid_points,
         output: [gamma_curve0, gamma_curve1, gamma_curve2],
@@ -281,13 +274,11 @@ fn make_lut_4x3(
 pub(crate) fn stage_lut_4x3(
     lut: &LutDataType,
     options: TransformOptions,
-    pcs: DataColorSpace,
 ) -> Result<Box<dyn Stage>, CmsError> {
-    let lut = make_lut_4x3(lut, options, pcs)?;
+    let lut = make_lut_4x3(lut, options)?;
     let transform = Lut4x3 {
         linearization: lut.linearization,
         interpolation_method: lut.interpolation_method,
-        pcs: lut.pcs,
         clut: lut.clut,
         grid_size: lut.grid_size,
         output: lut.output,
@@ -301,7 +292,6 @@ pub(crate) fn katana_input_stage_lut_4x3<
 >(
     lut: &LutDataType,
     options: TransformOptions,
-    pcs: DataColorSpace,
     bit_depth: usize,
 ) -> Result<Box<dyn KatanaInitialStage<f32, T> + Send + Sync>, CmsError> {
     // There is 4 possible cases:
@@ -309,12 +299,11 @@ pub(crate) fn katana_input_stage_lut_4x3<
     // - Linearization curves are non-linear, but gamma is linear
     // - Gamma curves are non-linear, but linearization is linear
     // - All curves linear
-    let lut = make_lut_4x3(lut, options, pcs)?;
+    let lut = make_lut_4x3(lut, options)?;
 
     let transform = KatanaLut4x3::<T> {
         linearization: lut.linearization,
         interpolation_method: lut.interpolation_method,
-        pcs: lut.pcs,
         clut: lut.clut,
         grid_size: lut.grid_size,
         output: lut.output,
@@ -348,7 +337,6 @@ pub(crate) fn create_lut4_norm_samples<const SAMPLES: usize>() -> Vec<f32> {
 pub(crate) fn create_lut4<const SAMPLES: usize>(
     lut: &LutDataType,
     options: TransformOptions,
-    pcs: DataColorSpace,
 ) -> Result<Vec<f32>, CmsError> {
     if lut.num_input_channels != 4 {
         return Err(CmsError::UnsupportedProfileConnection);
@@ -358,7 +346,7 @@ pub(crate) fn create_lut4<const SAMPLES: usize>(
     let src = create_lut4_norm_samples::<SAMPLES>();
     let mut dest = try_vec![0.; (lut_size as usize) / 4 * 3];
 
-    let lut_stage = stage_lut_4x3(lut, options, pcs)?;
+    let lut_stage = stage_lut_4x3(lut, options)?;
     lut_stage.transform(&src, &mut dest)?;
     Ok(dest)
 }

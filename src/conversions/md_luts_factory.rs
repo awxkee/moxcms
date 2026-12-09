@@ -29,7 +29,7 @@
 use crate::conversions::LutBarycentricReduction;
 use crate::conversions::katana::{
     CopyAlphaStage, InjectAlphaStage, Katana, KatanaInitialStage, KatanaIntermediateStage,
-    KatanaPostFinalizationStage, KatanaStageLabToXyz, KatanaStageXyzToLab,
+    KatanaPostFinalizationStage, KatanaStageLabToXyz, KatanaStageXyzToLab, alpha_channel_index,
     katana_create_rgb_lin_lut, katana_input_make_lut_nx3, katana_multi_dimensional_3xn_to_device,
     katana_multi_dimensional_nx3_to_pcs, katana_output_make_lut_3xn, katana_pcs_lab_v2_to_v4,
     katana_pcs_lab_v4_to_v2, katana_prepare_inverse_lut_rgb_xyz,
@@ -86,18 +86,34 @@ where
                     && source.color_space == DataColorSpace::Xyz =>
             {
                 source.color_space.check_layout(src_layout)?;
-                katana_input_stage_lut_3x3::<T>(lut, options, source.color_space, true, BIT_DEPTH)?
+                katana_input_stage_lut_3x3::<T>(
+                    src_layout,
+                    lut,
+                    options,
+                    source.color_space,
+                    true,
+                    BIT_DEPTH,
+                )?
             }
             LutWarehouse::Lut(lut) => katana_input_make_lut_nx3::<T>(
                 src_layout,
-                src_layout.channels(),
+                // A 3-channel LUT reads 3 inks even from `Layout::Rgba` (alpha is skipped).
+                if source.color_space.is_three_channels() {
+                    3
+                } else {
+                    src_layout.channels()
+                },
                 lut,
                 options,
-                source.pcs,
+                source.color_space,
                 BIT_DEPTH,
             )?,
             LutWarehouse::Multidimensional(mab) => katana_multi_dimensional_nx3_to_pcs::<T>(
-                src_layout, mab, options, source.pcs, BIT_DEPTH,
+                src_layout,
+                mab,
+                options,
+                source.color_space,
+                BIT_DEPTH,
             )?,
         },
     };
@@ -126,7 +142,11 @@ where
                 BIT_DEPTH,
             )?,
             LutWarehouse::Multidimensional(mab) => katana_multi_dimensional_3xn_to_device::<T>(
-                dst_layout, mab, options, dest.pcs, BIT_DEPTH,
+                dst_layout,
+                mab,
+                options,
+                dest.color_space,
+                BIT_DEPTH,
             )?,
         }
     } else if dest.is_matrix_shaper() {
@@ -174,26 +194,21 @@ pub(crate) fn prepare_alpha_finalizer<
 where
     f32: AsPrimitive<T>,
 {
-    if (dst_layout == Layout::GrayAlpha && dest.color_space == DataColorSpace::Gray)
-        || (dst_layout == Layout::Rgba || dest.color_space == DataColorSpace::Rgb)
-    {
-        return if (src_layout == Layout::GrayAlpha && source.color_space == DataColorSpace::Gray)
-            || (src_layout == Layout::Rgba || source.color_space == DataColorSpace::Rgb)
-        {
-            Some(Box::new(CopyAlphaStage {
-                src_layout,
-                dst_layout,
-                target_color_space: dest.color_space,
-                _phantom: Default::default(),
-            }))
-        } else {
-            Some(Box::new(InjectAlphaStage {
-                dst_layout,
-                target_color_space: dest.color_space,
-                _phantom: Default::default(),
-                bit_depth,
-            }))
-        };
-    }
-    None
+    let dst_alpha = alpha_channel_index(dst_layout, dest.color_space)?;
+    // CMYK and other 4-ink sources use `Layout::Rgba` too; their 4th channel is ink, not alpha.
+    Some(match alpha_channel_index(src_layout, source.color_space) {
+        Some(src_alpha) => Box::new(CopyAlphaStage {
+            src_channels: src_layout.channels(),
+            src_alpha,
+            dst_channels: dst_layout.channels(),
+            dst_alpha,
+            _phantom: Default::default(),
+        }),
+        None => Box::new(InjectAlphaStage {
+            dst_channels: dst_layout.channels(),
+            dst_alpha,
+            _phantom: Default::default(),
+            bit_depth,
+        }),
+    })
 }
