@@ -27,6 +27,7 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::conversions::katana::KatanaIntermediateStage;
+use crate::conversions::xyz_lab::clamped_pcs_lab;
 use crate::{CmsError, Lab, Xyz};
 
 #[derive(Default)]
@@ -35,7 +36,7 @@ pub(crate) struct KatanaStageLabToXyz {}
 impl KatanaIntermediateStage<f32> for KatanaStageLabToXyz {
     fn stage(&self, input: &mut Vec<f32>) -> Result<Vec<f32>, CmsError> {
         for dst in input.as_chunks_mut::<3>().0 {
-            let lab = Lab::new(dst[0], dst[1], dst[2]);
+            let lab = clamped_pcs_lab(dst[0], dst[1], dst[2]);
             let xyz = lab.to_pcs_xyz();
             dst[0] = xyz.x;
             dst[1] = xyz.y;
@@ -58,5 +59,36 @@ impl KatanaIntermediateStage<f32> for KatanaStageXyzToLab {
             dst[2] = lab.b;
         }
         Ok(std::mem::take(input))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::InPlaceStage;
+    use crate::conversions::xyz_lab::StageLabToXyz;
+
+    #[test]
+    fn katana_lab_to_xyz_matches_lut_stage_clamping() {
+        for lab in [
+            [0.013f32, 1.396, -0.024],
+            [-0.5, 0.5, 2.0],
+            [65535.0 / 65280.0; 3],
+            [0.5, 0.25, 0.75],
+        ] {
+            let mut lut_path = lab;
+            StageLabToXyz::default().transform(&mut lut_path).unwrap();
+            let katana_path = KatanaStageLabToXyz::default()
+                .stage(&mut lab.to_vec())
+                .unwrap();
+            assert_eq!(katana_path, lut_path, "{lab:?}");
+        }
+        let unclamped = KatanaStageLabToXyz::default()
+            .stage(&mut vec![0.013, 1.396, -0.024])
+            .unwrap();
+        let clamped = KatanaStageLabToXyz::default()
+            .stage(&mut vec![0.013, 65535.0 / 65280.0, 0.0])
+            .unwrap();
+        assert_eq!(unclamped, clamped);
     }
 }

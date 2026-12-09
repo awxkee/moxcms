@@ -38,7 +38,7 @@ mod stages;
 mod xyz_lab;
 mod xyz_rgb;
 
-pub(crate) use finalizers::{CopyAlphaStage, InjectAlphaStage};
+pub(crate) use finalizers::{CopyAlphaStage, InjectAlphaStage, alpha_channel_index};
 pub(crate) use md_3xn::katana_multi_dimensional_3xn_to_device;
 pub(crate) use md_nx3::katana_multi_dimensional_nx3_to_pcs;
 pub(crate) use md_pipeline::{katana_input_make_lut_nx3, katana_output_make_lut_3xn};

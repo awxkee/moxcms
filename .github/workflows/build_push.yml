@@ -130,6 +130,7 @@ jobs:
       - run: cargo test --features neon_luts
       - run: cargo test --features neon_shaper_fixed_point_paths,in_place
       - run: cargo test --features sve
+      - run: cargo test --features any_to_any,options
 
   tests_x86:
     name: Tests
@@ -149,6 +150,7 @@ jobs:
       - run: cargo test --features sse_luts
       - run: cargo test --features sse_shaper_fixed_point_paths,in_place
       - run: cargo test --features extended_range
+      - run: cargo test --features any_to_any,options
 
   clippy_x86:
     name: Clippy x86 Stable

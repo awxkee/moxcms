@@ -29,13 +29,35 @@
 #![cfg(feature = "lut")]
 use crate::{CmsError, InPlaceStage, Lab, Xyz};
 
+/// Upper bound of normalized PCS Lab after the v2 -> v4 rescale.
+///
+/// Legacy (v2/lut16) Lab stores 1.0 at 0xFF00, and 0xFFFF is still legal
+/// (L* ≈ 100.4, a*/b* ≈ +128). After scaling by 65535/65280 such a value is
+/// slightly above 1.0, so the clamp must not cut it to 1.0 or round-trips through
+/// v2 Lab lose their top code value.
+const PCS_LAB_MAX: f32 = 65535.0 / 65280.0;
+
+/// Builds a PCS Lab value with each normalized channel clamped to its legal range.
+///
+/// Stages before Lab -> XYZ (e.g. an mAB matrix followed by identity B curves,
+/// which are skipped) can emit values outside the encodable range; decoding those
+/// gives nonsensical Lab such as a* = +228. XYZ PCS is intentionally left unbounded.
+#[inline(always)]
+pub(crate) fn clamped_pcs_lab(l: f32, a: f32, b: f32) -> Lab {
+    Lab::new(
+        l.clamp(0.0, PCS_LAB_MAX),
+        a.clamp(0.0, PCS_LAB_MAX),
+        b.clamp(0.0, PCS_LAB_MAX),
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct StageLabToXyz {}
 
 impl InPlaceStage for StageLabToXyz {
     fn transform(&self, dst: &mut [f32]) -> Result<(), CmsError> {
         for dst in dst.as_chunks_mut::<3>().0.iter_mut() {
-            let lab = Lab::new(dst[0], dst[1], dst[2]);
+            let lab = clamped_pcs_lab(dst[0], dst[1], dst[2]);
             let xyz = lab.to_pcs_xyz();
             dst[0] = xyz.x;
             dst[1] = xyz.y;
@@ -58,5 +80,38 @@ impl InPlaceStage for StageXyzToLab {
             dst[2] = lab.b;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lab_to_xyz(v: [f32; 3]) -> [f32; 3] {
+        let mut v = v;
+        StageLabToXyz::default().transform(&mut v).unwrap();
+        v
+    }
+
+    #[test]
+    fn lab_to_xyz_clamps_out_of_range_pcs_lab() {
+        assert_eq!(
+            lab_to_xyz([0.013, 1.396, -0.024]),
+            lab_to_xyz([0.013, PCS_LAB_MAX, 0.0])
+        );
+        assert_eq!(
+            lab_to_xyz([-0.5, 0.5, 2.0]),
+            lab_to_xyz([0.0, 0.5, PCS_LAB_MAX])
+        );
+    }
+
+    #[test]
+    fn lab_to_xyz_keeps_v2_lab_top_code_value() {
+        // 0xFFFF in v2 Lab rescales to 65535/65280 and must not be cut to 1.0.
+        assert_ne!(lab_to_xyz([PCS_LAB_MAX; 3]), lab_to_xyz([1.0; 3]));
+        // In-range values are untouched.
+        let lab = [0.5, 0.25, 0.75];
+        let expected = Lab::new(lab[0], lab[1], lab[2]).to_pcs_xyz();
+        assert_eq!(lab_to_xyz(lab), [expected.x, expected.y, expected.z]);
     }
 }

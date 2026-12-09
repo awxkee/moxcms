@@ -31,8 +31,8 @@ use crate::conversions::mab::{BCurves3, MCurves3};
 use crate::err::try_vec;
 use crate::safe_math::SafeMul;
 use crate::{
-    CmsError, DataColorSpace, Hypercube, InPlaceStage, InterpolationMethod,
-    LutMultidimensionalType, MalformedSize, Matrix3d, Stage, TransformOptions, Vector3d, Vector3f,
+    CmsError, Hypercube, InPlaceStage, InterpolationMethod, LutMultidimensionalType, MalformedSize,
+    Matrix3d, Stage, TransformOptions, Vector3d, Vector3f,
 };
 
 #[allow(dead_code)]
@@ -44,7 +44,6 @@ struct ACurves4x3<'a> {
     clut: &'a [f32],
     grid_size: [u8; 4],
     interpolation_method: InterpolationMethod,
-    pcs: DataColorSpace,
     depth: usize,
 }
 
@@ -53,7 +52,6 @@ struct ACurves4x3Optimized<'a> {
     clut: &'a [f32],
     grid_size: [u8; 4],
     interpolation_method: InterpolationMethod,
-    pcs: DataColorSpace,
 }
 
 #[allow(dead_code)]
@@ -176,7 +174,6 @@ pub(crate) fn prepare_mab_4x3(
     mab: &LutMultidimensionalType,
     lut: &mut [f32],
     options: TransformOptions,
-    pcs: DataColorSpace,
 ) -> Result<Vec<f32>, CmsError> {
     const LERP_DEPTH: usize = 65536;
     const BP: usize = 13;
@@ -213,7 +210,6 @@ pub(crate) fn prepare_mab_4x3(
                 clut,
                 grid_size,
                 interpolation_method: options.interpolation_method,
-                pcs,
             };
             l.transform(lut, &mut new_lut)?;
         } else {
@@ -236,7 +232,6 @@ pub(crate) fn prepare_mab_4x3(
                 clut,
                 grid_size,
                 interpolation_method: options.interpolation_method,
-                pcs,
                 depth: DEPTH,
             };
             l.transform(lut, &mut new_lut)?;

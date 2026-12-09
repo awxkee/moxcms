@@ -32,6 +32,7 @@ mod lut4_to_3;
 mod lut4_to_3_q0_15;
 mod rgb_xyz;
 mod rgb_xyz_opt;
+mod rgb_xyz_opt_u8;
 mod rgb_xyz_q2_13_opt;
 mod rgb_xyz_q2_13_u8;
 mod t_lut3_to_3;
@@ -43,6 +44,8 @@ pub(crate) use lut4_to_3::AvxLut4x3Factory;
 pub(crate) use rgb_xyz::TransformShaperRgbAvx;
 #[cfg(feature = "avx_shaper_optimized_paths")]
 pub(crate) use rgb_xyz_opt::TransformShaperRgbOptAvx;
+#[cfg(feature = "avx_shaper_paths")]
+pub(crate) use rgb_xyz_opt_u8::TransformShaperRgbOptAvxU8;
 #[cfg(feature = "avx_shaper_fixed_point_paths")]
 pub(crate) use rgb_xyz_q2_13_opt::TransformShaperRgbQ2_13OptAvx;
 #[cfg(feature = "avx_shaper_fixed_point_paths")]

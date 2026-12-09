@@ -30,6 +30,7 @@
 #[cfg(feature = "in_place")]
 use crate::InPlaceTransformExecutor;
 use crate::conversions::rgb_xyz_q2_13_u8::MatrixShaperU8Q2_13;
+use crate::conversions::rgb_xyz_u8::{SHARED_GAMMA_RGBA, gamma_rgb_group};
 use crate::conversions::simd::aarch64::vld1q_s32;
 use crate::{CmsError, TransformExecutor};
 use std::arch::aarch64::*;
@@ -48,24 +49,33 @@ impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8, const PRECISION: i32>
     #[target_feature(enable = "neon")]
     fn transform_impl(&self, src: &[u8], dst: &mut [u8]) -> Result<(), CmsError> {
         let v_max_value = vdup_n_u16((self.profile.gamma_lut - 1) as u16);
-        self.profile
-            .transform::<SRC_LAYOUT, DST_LAYOUT>(src, dst, |r, g, b| {
+        self.profile.transform::<SRC_LAYOUT, DST_LAYOUT>(
+            src,
+            dst,
+            |r, g, b| {
                 let v = vaddq_s32(vaddq_s32(vld1q_s32(r), vld1q_s32(g)), vld1q_s32(b));
                 let v = vmin_u16(vqshrun_n_s32::<PRECISION>(v), v_max_value);
                 vget_lane_u64::<0>(vreinterpret_u64_u16(v))
-            })
+            },
+            gamma_rgb_group,
+            SHARED_GAMMA_RGBA,
+        )
     }
 
     #[cfg(feature = "in_place")]
     #[target_feature(enable = "neon")]
     fn transform_in_place_impl(&self, in_out: &mut [u8]) -> Result<(), CmsError> {
         let v_max_value = vdup_n_u16((self.profile.gamma_lut - 1) as u16);
-        self.profile
-            .transform_in_place::<SRC_LAYOUT>(in_out, |r, g, b| {
+        self.profile.transform_in_place::<SRC_LAYOUT>(
+            in_out,
+            |r, g, b| {
                 let v = vaddq_s32(vaddq_s32(vld1q_s32(r), vld1q_s32(g)), vld1q_s32(b));
                 let v = vmin_u16(vqshrun_n_s32::<PRECISION>(v), v_max_value);
                 vget_lane_u64::<0>(vreinterpret_u64_u16(v))
-            })
+            },
+            gamma_rgb_group,
+            SHARED_GAMMA_RGBA,
+        )
     }
 }
 

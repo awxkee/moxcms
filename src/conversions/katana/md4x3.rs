@@ -32,9 +32,8 @@ use crate::mlaf::mlaf;
 use crate::safe_math::SafeMul;
 use crate::trc::lut_interp_linear_float;
 use crate::{
-    CmsError, DataColorSpace, Hypercube, InterpolationMethod, LutMultidimensionalType,
-    MalformedSize, Matrix3d, Matrix3f, PointeeSizeExpressible, TransformOptions, Vector3d,
-    Vector3f,
+    CmsError, Hypercube, InterpolationMethod, LutMultidimensionalType, MalformedSize, Matrix3d,
+    Matrix3f, PointeeSizeExpressible, TransformOptions, Vector3d, Vector3f,
 };
 use num_traits::AsPrimitive;
 use std::marker::PhantomData;
@@ -197,7 +196,6 @@ fn make_multidimensional_4x3<
 >(
     mab: &LutMultidimensionalType,
     options: TransformOptions,
-    _pcs: DataColorSpace,
     direction: MultidimensionalDirection,
     bit_depth: usize,
 ) -> Result<Multidimensional4x3<T>, CmsError> {
@@ -302,13 +300,11 @@ pub(crate) fn multi_dimensional_4x3_to_pcs<
 >(
     mab: &LutMultidimensionalType,
     options: TransformOptions,
-    pcs: DataColorSpace,
     bit_depth: usize,
 ) -> Result<Box<dyn KatanaInitialStage<f32, T> + Send + Sync>, CmsError> {
     let transform = make_multidimensional_4x3::<T>(
         mab,
         options,
-        pcs,
         MultidimensionalDirection::DeviceToPcs,
         bit_depth,
     )?;

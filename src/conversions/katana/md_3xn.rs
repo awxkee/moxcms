@@ -138,11 +138,15 @@ where
     f32: AsPrimitive<T>,
 {
     fn to_output(&self, src: &mut [f32], dst: &mut [T]) -> Result<(), CmsError> {
+        let dst_channels = self.dst_layout.channels();
         if !src.len().is_multiple_of(3) {
             return Err(CmsError::LaneMultipleOfChannels);
         }
-        if !dst.len().is_multiple_of(self.output_inks) {
+        if !dst.len().is_multiple_of(dst_channels) {
             return Err(CmsError::LaneMultipleOfChannels);
+        }
+        if src.len() / 3 != dst.len() / dst_channels {
+            return Err(CmsError::LaneSizeMismatch);
         }
 
         self.to_output_impl(src, dst)?;
@@ -156,11 +160,15 @@ fn make_multidimensional_nx3<
     dst_layout: Layout,
     mab: &LutMultidimensionalType,
     _: TransformOptions,
-    pcs: DataColorSpace,
+    color_space: DataColorSpace,
     direction: MultidimensionalDirection,
     bit_depth: usize,
 ) -> Result<Multidimensional3xN<T>, CmsError> {
-    let real_inks = if pcs == DataColorSpace::Rgb {
+    // 3-channel colour spaces may come with alpha (`Layout::Rgba`); the LUT writes the first 3.
+    let real_inks = if color_space.is_three_channels() {
+        if dst_layout != Layout::Rgb && dst_layout != Layout::Rgba {
+            return Err(CmsError::InvalidInksCountForProfile);
+        }
         3
     } else {
         dst_layout.channels()
@@ -265,7 +273,7 @@ pub(crate) fn katana_multi_dimensional_3xn_to_device<
     dst_layout: Layout,
     mab: &LutMultidimensionalType,
     options: TransformOptions,
-    pcs: DataColorSpace,
+    color_space: DataColorSpace,
     bit_depth: usize,
 ) -> Result<Box<dyn KatanaFinalStage<f32, T> + Send + Sync>, CmsError>
 where
@@ -278,7 +286,7 @@ where
         dst_layout,
         mab,
         options,
-        pcs,
+        color_space,
         MultidimensionalDirection::PcsToDevice,
         bit_depth,
     )?;

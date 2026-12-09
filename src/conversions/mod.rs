@@ -73,6 +73,15 @@ mod rgb2gray;
 mod rgb2gray_extended;
 mod rgb_xyz_factory;
 #[cfg(any(
+    all(target_arch = "aarch64", feature = "neon_shaper_paths"),
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        feature = "sse_shaper_paths"
+    ),
+    all(target_arch = "x86_64", feature = "avx_shaper_paths")
+))]
+mod rgb_xyz_opt_u8;
+#[cfg(any(
     all(target_arch = "aarch64", feature = "neon_shaper_fixed_point_paths"),
     all(
         any(target_arch = "x86", target_arch = "x86_64"),
@@ -81,6 +90,24 @@ mod rgb_xyz_factory;
     all(target_arch = "x86_64", feature = "avx_shaper_fixed_point_paths")
 ))]
 mod rgb_xyz_q2_13_u8;
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        any(
+            feature = "neon_shaper_fixed_point_paths",
+            feature = "neon_shaper_paths"
+        )
+    ),
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        any(feature = "sse_shaper_fixed_point_paths", feature = "sse_shaper_paths")
+    ),
+    all(
+        target_arch = "x86_64",
+        any(feature = "avx_shaper_fixed_point_paths", feature = "avx_shaper_paths")
+    )
+))]
+mod rgb_xyz_u8;
 mod rgbxyz;
 mod rgbxyz_fixed;
 mod rgbxyz_float;
