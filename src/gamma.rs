@@ -33,6 +33,46 @@ use crate::*;
 use num_traits::AsPrimitive;
 use pxfm::*;
 
+/// `x^gamma` for `gamma > 0` through `dirty_powf`, kept to the range where it is valid.
+///
+/// `dirty_powf` has no range reduction: the `2^k` it builds wraps once `gamma * log2(x)`
+/// leaves about `[-127, 128]`, which returns garbage, e.g. a large negative value for `x = 0`.
+/// Inputs below `lo` (also `x <= 0` and NaN) give 0; inputs at or above `hi` give +inf.
+/// See [`dirty_powf_bounds`].
+#[inline(always)]
+pub(crate) fn bounded_dirty_powf(x: f32, gamma: f32, lo: f32, hi: f32) -> f32 {
+    let r = dirty_powf(x, gamma);
+    if x >= lo {
+        if x < hi { r } else { f32::INFINITY }
+    } else {
+        0.
+    }
+}
+
+/// Bounds `(lo, hi)` for [`bounded_dirty_powf`]: `x^gamma` is a normal `f32` for `x` in `[lo, hi)`.
+pub(crate) fn dirty_powf_bounds(gamma: f32) -> (f32, f32) {
+    let g = gamma as f64;
+    let lo = (f_exp2(-126.0 / g) as f32).max(f32::MIN_POSITIVE);
+    let hi = f_exp2(128.0 / g);
+    let hi = if hi >= f32::MAX as f64 {
+        f32::INFINITY
+    } else {
+        hi as f32
+    };
+    (lo, hi)
+}
+
+// Precomputed `dirty_powf_bounds` for the fixed CICP exponents.
+// Exponents below 1 only need to exclude zero, negatives, subnormals, NaN and infinity.
+#[cfg(feature = "extended_range")]
+const BOUNDS_POW_INV: (f32, f32) = (f32::MIN_POSITIVE, f32::INFINITY);
+#[cfg(feature = "extended_range")]
+const BOUNDS_POW_2P2: (f32, f32) = (5.7436973e-18, 3.2694305e17);
+#[cfg(feature = "extended_range")]
+const BOUNDS_POW_2P6: (f32, f32) = (2.580018e-15, 6.606003e14);
+#[cfg(feature = "extended_range")]
+const BOUNDS_POW_2P8: (f32, f32) = (2.8421694e-14, 5.7726e13);
+
 #[inline]
 /// Linear transfer function for sRGB
 fn srgb_to_linear(gamma: f64) -> f64 {
@@ -162,7 +202,8 @@ pub(crate) fn smpte428_to_linear(gamma: f64) -> f64 {
 /// Linear transfer function for Smpte 428
 pub(crate) fn smpte428_to_linearf_extended(gamma: f32) -> f32 {
     const SCALE: f32 = 1. / 0.91655527974030934;
-    dirty_powf(gamma.max(0.), 2.6) * SCALE
+    let (lo, hi) = BOUNDS_POW_2P6;
+    bounded_dirty_powf(gamma, 2.6, lo, hi) * SCALE
 }
 
 /// Gamma transfer function for Smpte 428
@@ -175,7 +216,8 @@ fn smpte428_from_linear(linear: f64) -> f64 {
 /// Gamma transfer function for Smpte 428
 fn smpte428_from_linearf(linear: f32) -> f32 {
     const POWER_VALUE: f32 = 1.0 / 2.6;
-    dirty_powf(0.91655527974030934 * linear.max(0.), POWER_VALUE)
+    let (lo, hi) = BOUNDS_POW_INV;
+    bounded_dirty_powf(0.91655527974030934 * linear, POWER_VALUE, lo, hi)
 }
 
 /// Linear transfer function for Smpte 240
@@ -401,9 +443,9 @@ fn pure_gamma_function(x: f64, gamma: f64) -> f64 {
 
 #[cfg(feature = "extended_range")]
 #[inline(always)]
-/// Pure gamma transfer function for gamma 2.2
-fn pure_gamma_function_f(x: f32, gamma: f32) -> f32 {
-    if x <= 0. { 0. } else { dirty_powf(x, gamma) }
+/// Pure gamma transfer function, `x <= 0` maps to 0
+fn pure_gamma_function_f(x: f32, gamma: f32, bounds: (f32, f32)) -> f32 {
+    bounded_dirty_powf(x, gamma, bounds.0, bounds.1)
 }
 
 pub(crate) fn iec61966_to_linear(gamma: f64) -> f64 {
@@ -464,7 +506,7 @@ fn gamma2p2_from_linear(linear: f64) -> f64 {
 #[inline]
 /// Pure gamma transfer function for gamma 2.2
 fn gamma2p2_from_linear_f(linear: f32) -> f32 {
-    pure_gamma_function_f(linear, 1. / 2.2)
+    pure_gamma_function_f(linear, 1. / 2.2, BOUNDS_POW_INV)
 }
 
 #[inline]
@@ -477,7 +519,7 @@ fn gamma2p2_to_linear(gamma: f64) -> f64 {
 #[inline]
 /// Linear transfer function for gamma 2.2
 fn gamma2p2_to_linear_f(gamma: f32) -> f32 {
-    pure_gamma_function_f(gamma, 2.2)
+    pure_gamma_function_f(gamma, 2.2, BOUNDS_POW_2P2)
 }
 
 #[inline]
@@ -490,7 +532,7 @@ fn gamma2p8_from_linear(linear: f64) -> f64 {
 #[inline]
 /// Pure gamma transfer function for gamma 2.8
 fn gamma2p8_from_linear_f(linear: f32) -> f32 {
-    pure_gamma_function_f(linear, 1. / 2.8)
+    pure_gamma_function_f(linear, 1. / 2.8, BOUNDS_POW_INV)
 }
 
 #[inline]
@@ -503,7 +545,7 @@ fn gamma2p8_to_linear(gamma: f64) -> f64 {
 #[inline]
 /// Linear transfer function for gamma 2.8
 fn gamma2p8_to_linear_f(gamma: f32) -> f32 {
-    pure_gamma_function_f(gamma, 2.8)
+    pure_gamma_function_f(gamma, 2.8, BOUNDS_POW_2P8)
 }
 
 #[inline]
@@ -1110,5 +1152,89 @@ mod tests {
         let z0 = bt1361_to_linear(0.5);
         let z1 = bt1361_from_linear(z0);
         assert!((0.5 - z1).abs() < 1e-5f64);
+    }
+
+    #[cfg(feature = "extended_range")]
+    #[test]
+    fn test_dirty_powf_bounds_constants() {
+        let close = |a: f32, b: f32| a == b || ((a - b) / b).abs() < 1e-5;
+        for (gamma, (lo, hi)) in [
+            (2.2f32, BOUNDS_POW_2P2),
+            (2.6, BOUNDS_POW_2P6),
+            (2.8, BOUNDS_POW_2P8),
+            (1. / 2.2, BOUNDS_POW_INV),
+            (1. / 2.6, BOUNDS_POW_INV),
+            (1. / 2.8, BOUNDS_POW_INV),
+        ] {
+            let (e_lo, e_hi) = dirty_powf_bounds(gamma);
+            assert!(close(lo, e_lo), "lo for {gamma}: {lo} vs {e_lo}");
+            assert!(close(hi, e_hi), "hi for {gamma}: {hi} vs {e_hi}");
+        }
+    }
+
+    #[test]
+    fn test_bounded_dirty_powf() {
+        // https://github.com/awxkee/moxcms/issues/227: dirty_powf(0, 461/256) is -1.65e8.
+        for gamma in [461f32 / 256., 2.2, 2.4, 2.6, 2.8, 1. / 2.2, 256. / 461.] {
+            let (lo, hi) = dirty_powf_bounds(gamma);
+            let pow = |x: f32| bounded_dirty_powf(x, gamma, lo, hi);
+            for x in [0f32, -0., -0.5, -1e-30, 1e-45, f32::NAN, f32::NEG_INFINITY] {
+                assert_eq!(pow(x), 0., "{x}^{gamma}");
+            }
+            if gamma > 1. {
+                // x^gamma is below the normal range.
+                assert_eq!(pow(1e-30), 0., "1e-30^{gamma}");
+            }
+            assert_eq!(pow(f32::INFINITY), f32::INFINITY, "inf^{gamma}");
+            let mut bits = 1u32;
+            while bits < f32::INFINITY.to_bits() {
+                let x = f32::from_bits(bits);
+                let r = pow(x);
+                let e = (x as f64).powf(gamma as f64);
+                assert!(r >= 0., "{x}^{gamma} = {r}");
+                if x < f32::MIN_POSITIVE {
+                    // Subnormal input, flushed: dirty_log2f does not handle it.
+                    assert_eq!(r, 0., "{x}^{gamma}");
+                } else if (1e-37..1e37).contains(&e) {
+                    assert!(((r as f64 - e) / e).abs() < 1e-3, "{x}^{gamma}: {r} vs {e}");
+                } else if e < 1e-38 {
+                    assert!(r < 1.2e-38, "{x}^{gamma}: {r} vs {e}");
+                }
+                bits += 4099;
+            }
+        }
+    }
+
+    #[cfg(feature = "extended_range")]
+    #[test]
+    fn test_pure_gamma_extended_black() {
+        let to_linear: [fn(f32) -> f32; 3] = [
+            smpte428_to_linearf_extended,
+            gamma2p2_to_linear_f,
+            gamma2p8_to_linear_f,
+        ];
+        let from_linear: [fn(f32) -> f32; 3] = [
+            smpte428_from_linearf,
+            gamma2p2_from_linear_f,
+            gamma2p8_from_linear_f,
+        ];
+        for f in to_linear.iter() {
+            // x^gamma is below the normal range.
+            for x in [1e-30f32, 1e-20] {
+                assert_eq!(f(x), 0., "f({x})");
+            }
+        }
+        for f in to_linear.iter().chain(from_linear.iter()) {
+            for x in [0f32, -0., -0.5, 1e-45, f32::NAN] {
+                assert_eq!(f(x), 0., "f({x})");
+            }
+            assert_eq!(f(f32::INFINITY), f32::INFINITY);
+        }
+        for (to, from) in to_linear.iter().zip(from_linear.iter()) {
+            for x in [1e-6f32, 0.01, 0.5, 1.0, 4.0] {
+                let r = from(to(x));
+                assert!(((r - x) / x).abs() < 1e-3, "round trip {x} -> {r}");
+            }
+        }
     }
 }

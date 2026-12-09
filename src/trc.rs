@@ -27,13 +27,14 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::cicp::create_rec709_parametric;
+use crate::gamma::{bounded_dirty_powf, dirty_powf_bounds};
 use crate::helpers::boxed_array;
 use crate::mlaf::{mlaf, neg_mlaf};
 use crate::transform::PointeeSizeExpressible;
 use crate::writer::FloatToFixedU8Fixed8;
 use crate::{CmsError, ColorProfile, DataColorSpace, Rgb, TransferCharacteristics};
 use num_traits::AsPrimitive;
-use pxfm::{dirty_powf, f_pow, f_powf};
+use pxfm::{f_pow, f_powf};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToneReprCurve {
@@ -66,7 +67,7 @@ impl ToneReprCurve {
                 }
                 if lut.len() == 1 {
                     let gamma = u8_fixed_8number_to_float(lut[0]);
-                    return Ok(Box::new(ToneCurveEvaluatorPureGamma { gamma }));
+                    return Ok(Box::new(ToneCurveEvaluatorPureGamma::new(gamma)));
                 }
                 let converted_curve = lut.iter().map(|&x| x as f32 / 65535.0).collect::<Vec<_>>();
                 Ok(Box::new(ToneCurveLutEvaluator {
@@ -106,7 +107,7 @@ impl ToneReprCurve {
                 }
                 if lut.len() == 1 {
                     let gamma = 1. / u8_fixed_8number_to_float(lut[0]);
-                    return Ok(Box::new(ToneCurveEvaluatorPureGamma { gamma }));
+                    return Ok(Box::new(ToneCurveEvaluatorPureGamma::new(gamma)));
                 }
                 let inverted_lut = invert_lut(lut, 16384);
                 let converted_curve = inverted_lut
@@ -1253,7 +1254,7 @@ impl ColorProfile {
                 }
                 if lut.len() == 1 {
                     let gamma = 1. / u8_fixed_8number_to_float(lut[0]);
-                    return Some(Box::new(ToneCurveEvaluatorPureGamma { gamma }));
+                    return Some(Box::new(ToneCurveEvaluatorPureGamma::new(gamma)));
                 }
                 None
             }
@@ -1408,7 +1409,7 @@ impl ColorProfile {
                 }
                 if lut.len() == 1 {
                     let gamma = u8_fixed_8number_to_float(lut[0]);
-                    return Some(Some(Box::new(ToneCurveEvaluatorPureGamma { gamma })));
+                    return Some(Some(Box::new(ToneCurveEvaluatorPureGamma::new(gamma))));
                 }
             }
             ToneReprCurve::Parametric(params) => {
@@ -1458,8 +1459,24 @@ pub(crate) struct ToneCurveParametricEvaluator {
     parametric: ParametricCurve,
 }
 
+/// Pure gamma `x^gamma`; `x <= 0` maps to 0, like a type 0 parametric curve.
 pub(crate) struct ToneCurveEvaluatorPureGamma {
     gamma: f32,
+    /// Bounds for [`bounded_dirty_powf`].
+    lo: f32,
+    hi: f32,
+}
+
+impl ToneCurveEvaluatorPureGamma {
+    pub(crate) fn new(gamma: f32) -> Self {
+        let (lo, hi) = dirty_powf_bounds(gamma);
+        Self { gamma, lo, hi }
+    }
+
+    #[inline(always)]
+    fn pow(&self, x: f32) -> f32 {
+        bounded_dirty_powf(x, self.gamma, self.lo, self.hi)
+    }
 }
 
 pub(crate) struct ToneCurveEvaluatorLinear {}
@@ -1491,15 +1508,11 @@ impl ToneCurveEvaluator for ToneCurveParametricEvaluator {
 
 impl ToneCurveEvaluator for ToneCurveEvaluatorPureGamma {
     fn evaluate_tristimulus(&self, rgb: Rgb<f32>) -> Rgb<f32> {
-        Rgb::new(
-            dirty_powf(rgb.r, self.gamma),
-            dirty_powf(rgb.g, self.gamma),
-            dirty_powf(rgb.b, self.gamma),
-        )
+        Rgb::new(self.pow(rgb.r), self.pow(rgb.g), self.pow(rgb.b))
     }
 
     fn evaluate_value(&self, value: f32) -> f32 {
-        dirty_powf(value, self.gamma)
+        self.pow(value)
     }
 }
 
@@ -1516,4 +1529,38 @@ impl ToneCurveEvaluator for ToneCurveEvaluatorLinear {
 pub trait ToneCurveEvaluator {
     fn evaluate_tristimulus(&self, rgb: Rgb<f32>) -> Rgb<f32>;
     fn evaluate_value(&self, value: f32) -> f32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pure_gamma_lut_black() {
+        // https://github.com/awxkee/moxcms/issues/227: ProPhoto `curv` with one entry, gamma 461/256.
+        let curve = ToneReprCurve::Lut(vec![461]);
+        let gamma = 461f32 / 256.;
+        let evaluators = [
+            (curve.make_linear_evaluator().unwrap(), gamma),
+            (curve.make_gamma_evaluator().unwrap(), 1. / gamma),
+        ];
+        for (evaluator, g) in evaluators.iter() {
+            for x in [0f32, -0., -0.5, 1e-45, f32::NAN] {
+                assert_eq!(evaluator.evaluate_value(x), 0., "{x}^{g}");
+            }
+            assert_eq!(evaluator.evaluate_value(f32::INFINITY), f32::INFINITY);
+            for x in [1e-10f32, 0.18, 0.5, 1.0, 2.0] {
+                let r = evaluator.evaluate_value(x);
+                let e = f_powf(x, *g);
+                assert!(((r - e) / e).abs() < 1e-3, "{x}^{g}: {r} vs {e}");
+            }
+            let rgb = evaluator.evaluate_tristimulus(Rgb::new(0., -0.25, 0.5));
+            assert_eq!(rgb.r, 0.);
+            assert_eq!(rgb.g, 0.);
+            assert!((rgb.b - f_powf(0.5, *g)).abs() < 1e-3);
+        }
+        // Linearization of 1e-30 is below the normal range, of 1e22 above it.
+        assert_eq!(evaluators[0].0.evaluate_value(1e-30), 0.);
+        assert_eq!(evaluators[0].0.evaluate_value(1e22), f32::INFINITY);
+    }
 }
