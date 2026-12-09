@@ -72,6 +72,15 @@ mod reduction;
 mod rgb2gray;
 mod rgb2gray_extended;
 mod rgb_xyz_factory;
+#[cfg(any(
+    all(target_arch = "aarch64", feature = "neon_shaper_fixed_point_paths"),
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        feature = "sse_shaper_fixed_point_paths"
+    ),
+    all(target_arch = "x86_64", feature = "avx_shaper_fixed_point_paths")
+))]
+mod rgb_xyz_q2_13_u8;
 mod rgbxyz;
 mod rgbxyz_fixed;
 mod rgbxyz_float;
@@ -84,7 +93,12 @@ mod rgbxyz_float;
 mod simd;
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "sse"))]
 mod sse;
-#[cfg(all(target_arch = "aarch64", feature = "sve"))]
+// 8-bit shaper only; the NEON table executor is preferred when it is available.
+#[cfg(all(
+    target_arch = "aarch64",
+    feature = "sve",
+    not(feature = "neon_shaper_fixed_point_paths")
+))]
 mod sve;
 mod transform_lut3_to_3;
 mod transform_lut3_to_4;

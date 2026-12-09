@@ -428,7 +428,7 @@ pub(crate) fn prism_select<W: Copy + PartialOrd>(dr: W, db: W, ox: u32, oz: u32)
 impl BarycentricWeight<f32> {
     pub(crate) fn create_ranged_256<const GRID_SIZE: usize>() -> Box<[BarycentricWeight<f32>; 256]>
     {
-        let mut weights = Box::new([BarycentricWeight::default(); 256]);
+        let mut weights = crate::helpers::boxed_array::<_, 256>(BarycentricWeight::default());
         for (index, weight) in weights.iter_mut().enumerate() {
             const SCALE: f32 = 1.0 / LUT_SAMPLING as f32;
             let x: i32 = index as i32 * (GRID_SIZE as i32 - 1) / LUT_SAMPLING as i32;
@@ -466,7 +466,7 @@ impl BarycentricWeight<f32> {
 impl BarycentricWeight<i16> {
     pub(crate) fn create_ranged_256<const GRID_SIZE: usize>() -> Box<[BarycentricWeight<i16>; 256]>
     {
-        let mut weights = Box::new([BarycentricWeight::default(); 256]);
+        let mut weights = crate::helpers::boxed_array::<_, 256>(BarycentricWeight::default());
         for (index, weight) in weights.iter_mut().enumerate() {
             const SCALE: f32 = 1.0 / LUT_SAMPLING as f32;
             let x: i32 = index as i32 * (GRID_SIZE as i32 - 1) / LUT_SAMPLING as i32;

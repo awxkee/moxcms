@@ -37,6 +37,8 @@ pub(crate) unsafe trait Is128BitsUnaligned {}
 
 unsafe impl Is128BitsUnaligned for [u16; 8] {}
 
+unsafe impl Is128BitsUnaligned for [i32; 4] {}
+
 /// Marker for values that can receive an unaligned 256-bit SIMD store.
 ///
 /// # Safety
@@ -74,6 +76,12 @@ pub(crate) mod x86 {
         unsafe {
             arch::_mm_broadcast_ss(mem_addr)
         }
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub(crate) fn _mm_loadu_si128<T: Is128BitsUnaligned>(mem_addr: &T) -> __m128i {
+        unsafe { arch::_mm_loadu_si128(ptr::from_ref(mem_addr).cast()) }
     }
 
     #[inline]

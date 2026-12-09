@@ -33,6 +33,7 @@ mod lut4_to_3_q0_15;
 mod rgb_xyz;
 mod rgb_xyz_opt;
 mod rgb_xyz_q2_13_opt;
+mod rgb_xyz_q2_13_u8;
 mod t_lut3_to_3;
 mod t_lut3_to_3_q0_15;
 
@@ -44,6 +45,8 @@ pub(crate) use rgb_xyz::TransformShaperRgbSse;
 pub(crate) use rgb_xyz_opt::TransformShaperRgbOptSse;
 #[cfg(feature = "sse_shaper_fixed_point_paths")]
 pub(crate) use rgb_xyz_q2_13_opt::TransformShaperQ2_13OptSse;
+#[cfg(feature = "sse_shaper_fixed_point_paths")]
+pub(crate) use rgb_xyz_q2_13_u8::TransformShaperQ2_13SseU8;
 #[cfg(feature = "sse_luts")]
 pub(crate) use t_lut3_to_3::SseLut3x3Factory;
 
