@@ -47,7 +47,11 @@
     forbid(unsafe_code)
 )]
 #![cfg_attr(
-    all(feature = "sve", target_arch = "aarch64"),
+    all(
+        feature = "sve",
+        target_arch = "aarch64",
+        not(feature = "neon_shaper_fixed_point_paths")
+    ),
     feature(stdarch_aarch64_sve)
 )]
 

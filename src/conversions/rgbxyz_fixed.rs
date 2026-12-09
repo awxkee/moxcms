@@ -432,10 +432,18 @@ create_rgb_xyz_dependant_q2_13_executor_fp!(
     TransformMatrixShaperOptimized
 );
 
-#[cfg(all(target_arch = "aarch64", feature = "sve"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    feature = "sve",
+    not(feature = "neon_shaper_fixed_point_paths")
+))]
 use crate::conversions::sve::TransformShaperQ2_13SveOpt;
 
-#[cfg(all(target_arch = "aarch64", feature = "sve"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    feature = "sve",
+    not(feature = "neon_shaper_fixed_point_paths")
+))]
 create_rgb_xyz_dependant_q2_13_executor_fp_typ!(
     u8,
     make_rgb_xyz_rgb_transform_sve_opt,

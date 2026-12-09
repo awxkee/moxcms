@@ -173,7 +173,7 @@ impl<T: Clone + PointeeSizeExpressible, const BUCKET: usize>
             let lut_scale = (gamma_lut - 1) as f32 / (T::NOT_FINITE_LINEAR_TABLE_SIZE - 1) as f32;
             (T::NOT_FINITE_LINEAR_TABLE_SIZE - 1) as f32 * lut_scale
         };
-        let mut new_box_linear = Box::new([R::default(); BUCKET]);
+        let mut new_box_linear = crate::helpers::boxed_array::<R, BUCKET>(R::default());
         for (dst, src) in new_box_linear.iter_mut().zip(self.linear.iter()) {
             *dst = (*src * linear_scale).round().as_();
         }
@@ -854,10 +854,20 @@ create_in_place_opt_rgb_xyz_fp_to_v!(
     TransformMatrixShaperOptimized
 );
 
-#[cfg(all(target_arch = "aarch64", feature = "in_place", feature = "sve"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    feature = "in_place",
+    feature = "sve",
+    not(feature = "neon_shaper_fixed_point_paths")
+))]
 use crate::conversions::sve::TransformShaperQ2_13SveOpt;
 
-#[cfg(all(target_arch = "aarch64", feature = "in_place", feature = "sve"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    feature = "in_place",
+    feature = "sve",
+    not(feature = "neon_shaper_fixed_point_paths")
+))]
 create_in_place_opt_rgb_xyz_fp_to_v_type!(
     u8,
     make_rgb_xyz_in_place_transform_q2_13_opt_sve,
