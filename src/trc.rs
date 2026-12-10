@@ -1503,6 +1503,10 @@ impl ToneCurveEvaluatorPureGamma {
 
     #[inline(always)]
     fn pow(&self, x: f32) -> f32 {
+        if self.gamma == 1. {
+            // `dirty_powf(x, 1.)` is inexact: 8 ulp off at `x = 0.0029144732`.
+            return x.max(0.);
+        }
         bounded_dirty_powf(x, self.gamma, self.lo, self.hi)
     }
 }
@@ -1646,6 +1650,29 @@ mod tests {
             check_white!(create_transform_10bit, 1023u16, options);
             check_white!(create_transform_12bit, 4095u16, options);
             check_white!(create_transform_16bit, 65535u16, options);
+        }
+    }
+
+    #[test]
+    fn test_pure_gamma_lut_one() {
+        // `curv` with one entry, gamma 256/256.
+        let curve = ToneReprCurve::Lut(vec![256]);
+        let evaluators = [
+            curve.make_linear_evaluator().unwrap(),
+            curve.make_gamma_evaluator().unwrap(),
+        ];
+        for evaluator in evaluators.iter() {
+            for i in 1..=65535u32 {
+                let x = i as f32 / 65535.;
+                assert_eq!(evaluator.evaluate_value(x).to_bits(), x.to_bits(), "{x}");
+            }
+            for x in [0f32, -0., -0.5, f32::NAN] {
+                assert_eq!(evaluator.evaluate_value(x), 0., "{x}");
+            }
+            let rgb = evaluator.evaluate_tristimulus(Rgb::new(0.18, -0.25, 1.));
+            assert_eq!(rgb.r.to_bits(), 0.18f32.to_bits());
+            assert_eq!(rgb.g, 0.);
+            assert_eq!(rgb.b.to_bits(), 1f32.to_bits());
         }
     }
 }
