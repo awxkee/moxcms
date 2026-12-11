@@ -2,7 +2,7 @@ workspace = { members = ["app", "fuzz"] }
 
 [package]
 name = "moxcms"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2024"
 description = "Simple Color Management in Rust"
 readme = "./README.md"
@@ -18,7 +18,7 @@ rust-version = "1.85.0"
 
 [dependencies]
 num-traits = "0.2"
-pxfm = "^0.1.1"
+pxfm = "0.2.1"
 
 [dev-dependencies]
 rand = "0.10.0"
