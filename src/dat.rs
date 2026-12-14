@@ -28,6 +28,7 @@
  */
 use crate::CmsError;
 use crate::writer::write_u16_be;
+use std::time::Duration;
 #[cfg(not(target_family = "wasm"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -101,14 +102,18 @@ impl ColorDateTime {
     /// Creates a new `ColorDateTime` from the current system time (UTC)
     pub fn now() -> Self {
         #[cfg(not(target_family = "wasm"))]
-        let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(v) => v,
-            Err(_) => return Self::default(),
-        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
         #[cfg(target_family = "wasm")]
-        use std::time::Duration;
-        #[cfg(target_family = "wasm")]
-        let now = Duration::new(365 * 60 * 60 * 24 * 30, 0);
+        let now = Some(Duration::new(365 * 60 * 60 * 24 * 30, 0));
+        Self::from_duration_since_epoch(now)
+    }
+
+    /// Converts a duration since the Unix epoch into a UTC date.
+    ///
+    /// `None` (system clock before 1970) falls back to 1970-01-01T00:00:00.
+    /// This must not call `Self::default()`, which calls `Self::now()`.
+    fn from_duration_since_epoch(since_epoch: Option<Duration>) -> Self {
+        let now = since_epoch.unwrap_or(Duration::ZERO);
         let mut days = (now.as_secs() / 86_400) as i64;
         let secs_of_day = (now.as_secs() % 86_400) as i64;
 
@@ -162,5 +167,57 @@ impl ColorDateTime {
         write_u16_be(into, hours);
         write_u16_be(into, minutes);
         write_u16_be(into, seconds);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn clock_before_epoch_falls_back_to_epoch() {
+        // A clock one second before 1970 makes `duration_since` fail.
+        let before_epoch = (UNIX_EPOCH - Duration::from_secs(1))
+            .duration_since(UNIX_EPOCH)
+            .ok();
+        assert!(before_epoch.is_none());
+        let date = ColorDateTime::from_duration_since_epoch(before_epoch);
+        assert_eq!(
+            date,
+            ColorDateTime {
+                year: 1970,
+                month: 1,
+                day_of_the_month: 1,
+                hours: 0,
+                minutes: 0,
+                seconds: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn duration_since_epoch_to_date() {
+        // 2000-02-29T12:34:56Z
+        let date = ColorDateTime::from_duration_since_epoch(Some(Duration::from_secs(951_827_696)));
+        assert_eq!(
+            date,
+            ColorDateTime {
+                year: 2000,
+                month: 2,
+                day_of_the_month: 29,
+                hours: 12,
+                minutes: 34,
+                seconds: 56,
+            }
+        );
+    }
+
+    #[test]
+    fn now_and_default_return() {
+        let now = ColorDateTime::now();
+        assert!(now.year >= 1970);
+        let default = ColorDateTime::default();
+        assert!(default.year >= 1970);
     }
 }
