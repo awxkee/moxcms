@@ -52,6 +52,9 @@ pub(crate) trait Backend: Copy {
     fn floor(self, x: f32) -> f32;
     /// See [Self::floor].
     fn ceil(self, x: f32) -> f32;
+    /// The nearest integer. On x86 without SSE4.1 it is a cast: it is the
+    /// nearest for `x` from zero below 2²³, but for 0.49999997, which gets 1.
+    fn round(self, x: f32) -> f32;
 }
 
 /// What the build target has.
@@ -105,6 +108,11 @@ impl Backend for Generic {
         fn ceil(self, x: f32) -> f32 {
             x.ceil()
         }
+
+        #[inline(always)]
+        fn round(self, x: f32) -> f32 {
+            x.round()
+        }
     }
 
     cfg_no_rounding! {
@@ -119,6 +127,11 @@ impl Backend for Generic {
         fn ceil(self, x: f32) -> f32 {
             let t = x as i32 as f32;
             if t < x { t + 1. } else { t }
+        }
+
+        #[inline(always)]
+        fn round(self, x: f32) -> f32 {
+            (x + 0.5) as i32 as f32
         }
 
     }
@@ -150,6 +163,11 @@ impl Backend for Avx2Fma {
     fn ceil(self, x: f32) -> f32 {
         x.ceil()
     }
+
+    #[inline(always)]
+    fn round(self, x: f32) -> f32 {
+        x.round()
+    }
 }
 
 /// A kernel that [dispatch] runs: a closure that is generic over the backend.
@@ -177,6 +195,24 @@ pub(crate) fn dispatch<K: Kernel>(kernel: K) -> K::Output {
         return unsafe { run(kernel) };
     }
     kernel.run(Generic)
+}
+
+/// Scales every value by `q` and rounds it to the nearest integer, in place,
+/// with the backend that the processor has: the values are ready for a cast.
+#[cfg_attr(not(feature = "lut"), allow(dead_code))]
+#[inline(never)]
+pub(crate) fn scale_and_round(values: &mut [f32], q: f32) {
+    struct Round<'a>(&'a mut [f32], f32);
+    impl Kernel for Round<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self, backend: impl Backend) {
+            for value in self.0 {
+                *value = backend.round(*value * self.1);
+            }
+        }
+    }
+    dispatch(Round(values, q))
 }
 
 /// A stage that takes a [Backend]. It is an [InPlaceStage] that runs with
@@ -227,6 +263,9 @@ mod tests {
         for x in positive {
             assert_eq!(backend.floor(x), x.floor(), "floor {x}");
             assert_eq!(backend.ceil(x), x.ceil(), "ceil {x}");
+            if x != 0.49999997 {
+                assert_eq!(backend.round(x), x.round(), "round {x}");
+            }
         }
         for x in [2147483648., 3e9, 1e30, f32::INFINITY] {
             assert!(backend.floor(x) >= 2147483648., "floor {x}");

@@ -27,10 +27,12 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "avx_luts")]
+use crate::backend::scale_and_round;
 use crate::conversions::LutBarycentricReduction;
 use crate::conversions::avx::interpolator::*;
 use crate::conversions::avx::interpolator_q0_15::AvxAlignedI16;
 use crate::conversions::avx::t_lut3_to_3_q0_15::TransformLut3x3AvxQ0_15;
+use crate::conversions::interpolator::node_i16;
 use crate::conversions::interpolator::{
     BarycentricWeight, PackedWeightF32, PackedWeightQ0_15, lut_edge_padding, pack_weights,
     pack_weights_f32,
@@ -239,18 +241,13 @@ impl Lut3x3Factory for AvxLut3x3Factory {
     {
         if T::FINITE && options.prefer_fixed_point && BIT_DEPTH < 16 {
             let q = ((1i32 << BIT_DEPTH) - 1) as f32;
+            let mut lut = lut;
+            scale_and_round(&mut lut, q);
             let lut = lut
                 .as_chunks::<3>()
                 .0
                 .iter()
-                .map(|x| {
-                    AvxAlignedI16([
-                        (x[0] * q + 0.5) as i16,
-                        (x[1] * q + 0.5) as i16,
-                        (x[2] * q + 0.5) as i16,
-                        0,
-                    ])
-                })
+                .map(|x| AvxAlignedI16(node_i16(x)))
                 .chain((0..lut_edge_padding::<GRID_SIZE>()).map(|_| AvxAlignedI16([0; 4])))
                 .collect::<Vec<_>>();
             return match options.barycentric_weight_scale {

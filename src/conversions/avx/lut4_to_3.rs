@@ -31,6 +31,7 @@ use crate::conversions::LutBarycentricReduction;
 use crate::conversions::avx::interpolator::*;
 use crate::conversions::avx::interpolator_q0_15::AvxAlignedI16;
 use crate::conversions::avx::lut4_to_3_q0_15::TransformLut4To3AvxQ0_15;
+use crate::conversions::interpolator::node_i16;
 use crate::conversions::interpolator::{
     BarycentricWeight, PackedWeight, PackedWeightF32, PackedWeightQ0_15, assert_k_inner_lut,
     collect_k_inner, pack_weights, pack_weights_f32,
@@ -232,13 +233,8 @@ impl Lut4x3Factory for AvxLut4x3Factory {
     {
         if T::FINITE && options.prefer_fixed_point && BIT_DEPTH < 16 {
             let q = ((1i32 << BIT_DEPTH) - 1) as f32;
-            let lut = collect_k_inner::<_, GRID_SIZE>(lut, |x| {
-                AvxAlignedI16([
-                    (x[0] * q + 0.5) as i16,
-                    (x[1] * q + 0.5) as i16,
-                    (x[2] * q + 0.5) as i16,
-                    0,
-                ])
+            let lut = collect_k_inner::<_, GRID_SIZE>(lut.scaled_and_rounded(q), |x| {
+                AvxAlignedI16(node_i16(x))
             })?;
             assert_k_inner_lut::<GRID_SIZE>(lut.len());
             return Ok(match options.barycentric_weight_scale {

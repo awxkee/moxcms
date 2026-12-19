@@ -234,6 +234,14 @@ pub(crate) fn collect_k_inner<E: Copy + Default, const GRID_SIZE: usize>(
     Ok(out)
 }
 
+/// A node of 3 values that are rounded already, see
+/// [crate::backend::scale_and_round], as 4 lanes of `i16`.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn node_i16(node: &[f32; 3]) -> [i16; 4] {
+    [node[0] as i16, node[1] as i16, node[2] as i16, 0]
+}
+
 /// Checks that LUT is as long as [collect_k_inner] makes it, the hot loops rely on it.
 #[allow(dead_code)]
 pub(crate) fn assert_k_inner_lut<const GRID_SIZE: usize>(lut_len: usize) {

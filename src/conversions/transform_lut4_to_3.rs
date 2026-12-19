@@ -517,14 +517,9 @@ impl Lut4x3Factory for DefaultLut4x3Factory {
 
         if use_fixed_point {
             let q = ((1i32 << BIT_DEPTH) - 1) as f32;
-            let lut: Vec<AlignedI16x4> = lut.collect(|x| {
-                AlignedI16x4([
-                    (x[0] * q + 0.5) as i16,
-                    (x[1] * q + 0.5) as i16,
-                    (x[2] * q + 0.5) as i16,
-                    0,
-                ])
-            })?;
+            let lut: Vec<AlignedI16x4> = lut
+                .scaled_and_rounded(q)
+                .collect(|x| AlignedI16x4(node_i16(x)))?;
             return Ok(match options.barycentric_weight_scale {
                 BarycentricWeightScale::Low => {
                     Arc::new(

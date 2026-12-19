@@ -27,8 +27,10 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "neon_luts")]
+use crate::backend::scale_and_round;
 use crate::conversions::LutBarycentricReduction;
 use crate::conversions::interpolator::BarycentricWeight;
+use crate::conversions::interpolator::node_i16;
 use crate::conversions::interpolator::{
     PackedWeightF32, PackedWeightQ0_15, lut_edge_padding, pack_weights, pack_weights_f32,
 };
@@ -240,18 +242,13 @@ impl Lut3x3Factory for NeonLut3x3Factory {
             && std::arch::is_aarch64_feature_detected!("rdm")
         {
             let q = ((1i32 << BIT_DEPTH) - 1) as f32;
+            let mut lut = lut;
+            scale_and_round(&mut lut, q);
             let lut = lut
                 .as_chunks::<3>()
                 .0
                 .iter()
-                .map(|x| {
-                    NeonAlignedI16x4([
-                        (x[0] * q + 0.5) as i16,
-                        (x[1] * q + 0.5) as i16,
-                        (x[2] * q + 0.5) as i16,
-                        0,
-                    ])
-                })
+                .map(|x| NeonAlignedI16x4(node_i16(x)))
                 .chain((0..lut_edge_padding::<GRID_SIZE>()).map(|_| NeonAlignedI16x4([0; 4])))
                 .collect::<Vec<_>>();
 

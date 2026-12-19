@@ -27,7 +27,7 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "lut")]
-use crate::backend::{Backend, BackendStage};
+use crate::backend::{Backend, BackendStage, scale_and_round};
 use crate::conversions::lut3x3::{create_lut3x3, create_lut3x3_grid, stage_lut_3x3};
 #[cfg(feature = "any_to_any")]
 use crate::conversions::lut3x3::{katana_input_stage_lut_3x3, katana_output_stage_lut_3x3};
@@ -105,7 +105,31 @@ pub(crate) enum Grid4x3<'a> {
     },
 }
 
-impl Grid4x3<'_> {
+impl<'a> Grid4x3<'a> {
+    /// The grid with every value scaled by `q` and rounded to the nearest
+    /// integer, see [scale_and_round].
+    pub(crate) fn scaled_and_rounded(self, q: f32) -> Grid4x3<'a> {
+        match self {
+            Grid4x3::Whole(mut lut) => {
+                scale_and_round(&mut lut, q);
+                Grid4x3::Whole(lut)
+            }
+            Grid4x3::Planes {
+                planes,
+                plane,
+                mut fill,
+            } => Grid4x3::Planes {
+                planes,
+                plane,
+                fill: Box::new(move |k, part| {
+                    fill(k, part)?;
+                    scale_and_round(part, q);
+                    Ok(())
+                }),
+            },
+        }
+    }
+
     pub(crate) fn collect<E>(self, map: impl Fn(&[f32; 3]) -> E) -> Result<Vec<E>, CmsError> {
         match self {
             Grid4x3::Whole(lut) => Ok(lut.as_chunks::<3>().0.iter().map(map).collect()),
