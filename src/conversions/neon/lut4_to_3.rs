@@ -238,9 +238,9 @@ impl Lut4x3Factory for NeonLut4x3Factory {
             let q = ((1i32 << BIT_DEPTH) - 1) as f32;
             let lut = collect_k_inner::<_, GRID_SIZE>(lut, |x| {
                 NeonAlignedI16x4([
-                    (x[0] * q).round() as i16,
-                    (x[1] * q).round() as i16,
-                    (x[2] * q).round() as i16,
+                    (x[0] * q + 0.5) as i16,
+                    (x[1] * q + 0.5) as i16,
+                    (x[2] * q + 0.5) as i16,
                     0,
                 ])
             })?;

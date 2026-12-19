@@ -27,12 +27,13 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "lut")]
+use crate::conversions::grid_resampler::GridResampler;
 #[cfg(feature = "any_to_any")]
 use crate::conversions::katana::KatanaInitialStage;
 use crate::err::try_vec;
 use crate::profile::LutDataType;
 use crate::safe_math::{SafeMul, SafePowi};
-use crate::trc::lut_interp_linear_float;
+use crate::trc::{lut_interp_linear_float, lut_interp_linear_float_all};
 use crate::{
     CmsError, Hypercube, InterpolationMethod, MalformedSize, PointeeSizeExpressible, Stage,
     TransformOptions, Vector3f,
@@ -271,6 +272,44 @@ fn make_lut_4x3(lut: &LutDataType, options: TransformOptions) -> Result<Lut4x3, 
     Ok(transform)
 }
 
+/// [GridResampler] of a lut8/lut16 table with its curves.
+pub(crate) struct Lut4x3GridSampler {
+    clut: Vec<f32>,
+    grid: GridResampler,
+}
+
+impl Lut4x3GridSampler {
+    /// None if the grid can't be made by [GridResampler].
+    pub(crate) fn new(
+        lut: &LutDataType,
+        options: TransformOptions,
+        samples: usize,
+    ) -> Result<Option<Self>, CmsError> {
+        let lut = make_lut_4x3(lut, options)?;
+        let curves = lut.linearization.iter().chain(lut.output.iter());
+        if curves.clone().any(|curve| curve.is_empty()) {
+            return Ok(None);
+        }
+        let size = [lut.grid_size as usize; 4];
+        let curve = |axis: usize, values: &mut [f32]| {
+            lut_interp_linear_float_all(values, &lut.linearization[axis])
+        };
+        let grid = GridResampler::new(&size, samples, true, lut.interpolation_method, curve)?;
+        Ok(grid.map(|mut grid| {
+            grid.set_output_curves(lut.output);
+            Self {
+                clut: lut.clut,
+                grid,
+            }
+        }))
+    }
+
+    /// Fills the plane `k` of the last input, see [GridResampler::plane].
+    pub(crate) fn plane(&mut self, k: usize, out: &mut [f32]) -> Result<(), CmsError> {
+        self.grid.plane(&self.clut, k, out)
+    }
+}
+
 pub(crate) fn stage_lut_4x3(
     lut: &LutDataType,
     options: TransformOptions,
@@ -342,10 +381,18 @@ pub(crate) fn create_lut4<const SAMPLES: usize>(
         return Err(CmsError::UnsupportedProfileConnection);
     }
     let lut_size: u32 = (4 * SAMPLES * SAMPLES * SAMPLES * SAMPLES) as u32;
-
-    let src = create_lut4_norm_samples::<SAMPLES>();
     let mut dest = try_vec![0.; (lut_size as usize) / 4 * 3];
 
+    if let Some(mut sampler) = Lut4x3GridSampler::new(lut, options, SAMPLES)? {
+        // Planes of the last input follow each other, as in the samples below.
+        let planes = dest.chunks_exact_mut(SAMPLES * SAMPLES * SAMPLES * 3);
+        for (k, plane) in planes.enumerate() {
+            sampler.plane(k, plane)?;
+        }
+        return Ok(dest);
+    }
+
+    let src = create_lut4_norm_samples::<SAMPLES>();
     let lut_stage = stage_lut_4x3(lut, options)?;
     lut_stage.transform(&src, &mut dest)?;
     Ok(dest)
@@ -430,3 +477,66 @@ impl LutDataType {
     }
 }
 */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Matrix3d;
+    use crate::conversions::grid_resampler::all_methods;
+    use crate::profile::{LutStore, LutType};
+
+    /// The grid sampler must give the same grid as the stage run on every node.
+    #[test]
+    fn grid_sampler_matches_stage() {
+        const SAMPLES: usize = 9;
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as u16
+        };
+        for grid in [1u8, 2, 5, 9] {
+            let g = grid as usize;
+            // Input curves are not monotonic and reach both ends of the table.
+            let input_table: Vec<u16> = (0..4 * 7).map(|_| rnd()).collect();
+            let lut = LutDataType {
+                num_input_channels: 4,
+                num_output_channels: 3,
+                num_clut_grid_points: grid,
+                matrix: Matrix3d::IDENTITY,
+                num_input_table_entries: 7,
+                num_output_table_entries: 5,
+                input_table: LutStore::Store16(input_table),
+                clut_table: LutStore::Store16((0..g * g * g * g * 3).map(|_| rnd()).collect()),
+                output_table: LutStore::Store16((0..3 * 5).map(|_| rnd()).collect()),
+                lut_type: LutType::Lut16,
+            };
+            for interpolation_method in all_methods() {
+                let options = TransformOptions {
+                    interpolation_method,
+                    ..Default::default()
+                };
+                let samples = create_lut4_norm_samples::<SAMPLES>();
+                let mut expected = vec![0f32; samples.len() / 4 * 3];
+                stage_lut_4x3(&lut, options)
+                    .unwrap()
+                    .transform(&samples, &mut expected)
+                    .unwrap();
+                assert!(
+                    Lut4x3GridSampler::new(&lut, options, SAMPLES)
+                        .unwrap()
+                        .is_some()
+                );
+                let grid = create_lut4::<SAMPLES>(&lut, options).unwrap();
+                assert_eq!(grid.len(), expected.len());
+                for (i, (a, b)) in grid.iter().zip(expected.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() < 1e-4,
+                        "{interpolation_method:?}, node value {i}: {a} != {b}"
+                    );
+                }
+            }
+        }
+    }
+}

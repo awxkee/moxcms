@@ -246,9 +246,9 @@ impl Lut3x3Factory for NeonLut3x3Factory {
                 .iter()
                 .map(|x| {
                     NeonAlignedI16x4([
-                        (x[0] * q).round() as i16,
-                        (x[1] * q).round() as i16,
-                        (x[2] * q).round() as i16,
+                        (x[0] * q + 0.5) as i16,
+                        (x[1] * q + 0.5) as i16,
+                        (x[2] * q + 0.5) as i16,
                         0,
                     ])
                 })

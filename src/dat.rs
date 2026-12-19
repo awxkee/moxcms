@@ -29,8 +29,13 @@
 use crate::CmsError;
 use crate::writer::write_u16_be;
 use std::time::Duration;
-#[cfg(not(target_family = "wasm"))]
+// Bare wasm (`wasm*-unknown-unknown`) has no system clock: `SystemTime::now()` panics there.
+// Other wasm targets (WASI, Emscripten) do have one.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Seconds from the Unix epoch to 9999-12-31T23:59:59Z, the latest date stored here.
+const MAX_SECS_SINCE_EPOCH: u64 = 253_402_300_799;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
@@ -43,32 +48,20 @@ pub struct ColorDateTime {
     pub seconds: u16,
 }
 
-fn is_leap(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
-}
-
-fn days_in_month(year: i32, month: i32) -> i32 {
-    match month {
-        1 => 31,
-        2 => {
-            if is_leap(year) {
-                29
-            } else {
-                28
-            }
-        }
-        3 => 31,
-        4 => 30,
-        5 => 31,
-        6 => 30,
-        7 => 31,
-        8 => 31,
-        9 => 30,
-        10 => 31,
-        11 => 30,
-        12 => 31,
-        _ => unreachable!("Unknown month"),
-    }
+/// Converts days since 1970-01-01 into a proleptic Gregorian `(year, month, day)`.
+///
+/// Constant time; Howard Hinnant's `civil_from_days` for non-negative day counts.
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468; // shift epoch to 0000-03-01
+    let era = z / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365], March-based
+    let mp = (5 * doy + 2) / 153; // [0, 11], March = 0
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    (year, month, day)
 }
 
 impl Default for ColorDateTime {
@@ -99,57 +92,42 @@ impl ColorDateTime {
         })
     }
 
-    /// Creates a new `ColorDateTime` from the current system time (UTC)
+    /// Creates a new `ColorDateTime` from the current system time (UTC).
+    ///
+    /// Fallbacks when the real time can't be represented:
+    /// - a system clock set before 1970 gives 1970-01-01T00:00:00;
+    /// - a clock past the year 9999 gives 9999-12-31T23:59:59;
+    /// - targets with no system clock (`wasm*-unknown-unknown`) get a fixed
+    ///   date, 1999-12-25T00:00:00.
     pub fn now() -> Self {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         let now = Some(Duration::new(365 * 60 * 60 * 24 * 30, 0));
         Self::from_duration_since_epoch(now)
     }
 
     /// Converts a duration since the Unix epoch into a UTC date.
     ///
-    /// `None` (system clock before 1970) falls back to 1970-01-01T00:00:00.
+    /// `None` (system clock before 1970) falls back to 1970-01-01T00:00:00,
+    /// and durations past 9999-12-31T23:59:59 are clamped to it.
     /// This must not call `Self::default()`, which calls `Self::now()`.
     fn from_duration_since_epoch(since_epoch: Option<Duration>) -> Self {
-        let now = since_epoch.unwrap_or(Duration::ZERO);
-        let mut days = (now.as_secs() / 86_400) as i64;
-        let secs_of_day = (now.as_secs() % 86_400) as i64;
+        let secs = since_epoch
+            .unwrap_or(Duration::ZERO)
+            .as_secs()
+            .min(MAX_SECS_SINCE_EPOCH);
+        let (year, month, day) = civil_from_days(secs / 86_400);
+        let secs_of_day = secs % 86_400;
 
-        let mut year = 1970;
-        loop {
-            let year_days = if is_leap(year) { 366 } else { 365 };
-            if days >= year_days {
-                days -= year_days;
-                year += 1;
-            } else {
-                break;
-            }
-        }
-
-        let mut month = 1;
-        loop {
-            let mdays = days_in_month(year, month);
-            if days >= mdays as i64 {
-                days -= mdays as i64;
-                month += 1;
-            } else {
-                break;
-            }
-        }
-        let day = days + 1; // days from zero based to 1 base
-
-        let hour = secs_of_day / 3600;
-        let min = (secs_of_day % 3600) / 60;
-        let sec = secs_of_day % 60;
+        // All values are in range after the clamp above: year <= 9999.
         Self {
             year: year as u16,
             month: month as u16,
             day_of_the_month: day as u16,
-            hours: hour as u16,
-            minutes: min as u16,
-            seconds: sec as u16,
+            hours: (secs_of_day / 3_600) as u16,
+            minutes: (secs_of_day % 3_600 / 60) as u16,
+            seconds: (secs_of_day % 60) as u16,
         }
     }
 
@@ -173,16 +151,25 @@ impl ColorDateTime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::UNIX_EPOCH;
 
+    fn date(secs: u64) -> ColorDateTime {
+        ColorDateTime::from_duration_since_epoch(Some(Duration::from_secs(secs)))
+    }
+
+    // A clock one second before 1970 makes `duration_since` fail.
+    // Not on bare wasm, where `UNIX_EPOCH - 1s` itself panics.
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     #[test]
-    fn clock_before_epoch_falls_back_to_epoch() {
-        // A clock one second before 1970 makes `duration_since` fail.
+    fn clock_before_epoch_gives_none() {
         let before_epoch = (UNIX_EPOCH - Duration::from_secs(1))
             .duration_since(UNIX_EPOCH)
             .ok();
         assert!(before_epoch.is_none());
-        let date = ColorDateTime::from_duration_since_epoch(before_epoch);
+    }
+
+    #[test]
+    fn clock_before_epoch_falls_back_to_epoch() {
+        let date = ColorDateTime::from_duration_since_epoch(None);
         assert_eq!(
             date,
             ColorDateTime {
@@ -199,9 +186,8 @@ mod tests {
     #[test]
     fn duration_since_epoch_to_date() {
         // 2000-02-29T12:34:56Z
-        let date = ColorDateTime::from_duration_since_epoch(Some(Duration::from_secs(951_827_696)));
         assert_eq!(
-            date,
+            date(951_827_696),
             ColorDateTime {
                 year: 2000,
                 month: 2,
@@ -211,6 +197,52 @@ mod tests {
                 seconds: 56,
             }
         );
+    }
+
+    #[test]
+    fn far_future_clock_is_clamped_to_year_9999() {
+        let last = ColorDateTime {
+            year: 9999,
+            month: 12,
+            day_of_the_month: 31,
+            hours: 23,
+            minutes: 59,
+            seconds: 59,
+        };
+        assert_eq!(date(MAX_SECS_SINCE_EPOCH), last);
+        assert_eq!(date(MAX_SECS_SINCE_EPOCH + 1), last);
+        // Must neither hang nor wrap the year.
+        assert_eq!(date(u64::MAX), last);
+    }
+
+    #[test]
+    fn civil_from_days_matches_day_by_day_count() {
+        fn is_leap(y: u64) -> bool {
+            (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+        }
+        fn days_in_month(y: u64, m: u64) -> u64 {
+            match m {
+                2 if is_leap(y) => 29,
+                2 => 28,
+                4 | 6 | 9 | 11 => 30,
+                _ => 31,
+            }
+        }
+        // Walk every day through 9999-12-31, covering all century and 400-year rules.
+        let (mut y, mut m, mut d) = (1970, 1, 1);
+        for days in 0..=(MAX_SECS_SINCE_EPOCH / 86_400) {
+            assert_eq!(civil_from_days(days), (y, m, d), "day {days}");
+            d += 1;
+            if d > days_in_month(y, m) {
+                d = 1;
+                m += 1;
+                if m > 12 {
+                    m = 1;
+                    y += 1;
+                }
+            }
+        }
+        assert_eq!((y, m, d), (10000, 1, 1));
     }
 
     #[test]

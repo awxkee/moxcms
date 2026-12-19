@@ -52,8 +52,9 @@ pub(crate) struct TransformLut3x4<
     pub(crate) _phantom1: PhantomData<U>,
     pub(crate) interpolation_method: InterpolationMethod,
     pub(crate) weights: Box<[BarycentricWeight<f32>; BINS]>,
-    pub(crate) color_space: DataColorSpace,
-    pub(crate) is_linear: bool,
+    /// Color space of the source, which is the one that indexes the table.
+    pub(crate) source_color_space: DataColorSpace,
+    pub(crate) destination_color_space: DataColorSpace,
 }
 
 impl<
@@ -148,9 +149,8 @@ where
             return Err(CmsError::LaneSizeMismatch);
         }
 
-        if self.color_space == DataColorSpace::Lab
-            || (self.is_linear && self.color_space == DataColorSpace::Rgb)
-            || self.color_space == DataColorSpace::Xyz
+        if self.source_color_space == DataColorSpace::Lab
+            || self.source_color_space == DataColorSpace::Xyz
         {
             use crate::conversions::interpolator::Trilinear;
             self.transform_chunk(src, dst, Trilinear::<GRID_SIZE> {});
@@ -170,6 +170,14 @@ where
                 InterpolationMethod::Prism => {
                     use crate::conversions::interpolator::Prismatic;
                     self.transform_chunk(src, dst, Prismatic::<GRID_SIZE> {});
+                }
+                // Tetrahedral is the default for CMYK: it follows the neutral axis, which
+                // is a diagonal of the RGB cube, where trilinear pulls in chromatic nodes.
+                InterpolationMethod::Linear
+                    if self.destination_color_space == DataColorSpace::Cmyk =>
+                {
+                    use crate::conversions::interpolator::Tetrahedral;
+                    self.transform_chunk(src, dst, Tetrahedral::<GRID_SIZE> {});
                 }
                 InterpolationMethod::Linear => {
                     use crate::conversions::interpolator::Trilinear;
@@ -191,8 +199,8 @@ pub(crate) fn make_transform_3x4<
     layout: Layout,
     lut: Vec<f32>,
     options: TransformOptions,
-    color_space: DataColorSpace,
-    is_linear: bool,
+    source_color_space: DataColorSpace,
+    destination_color_space: DataColorSpace,
 ) -> Arc<dyn TransformExecutor<T> + Sync + Send>
 where
     f32: AsPrimitive<T>,
@@ -216,8 +224,8 @@ where
                 _phantom1: PhantomData,
                 interpolation_method: options.interpolation_method,
                 weights: BarycentricWeight::<f32>::create_ranged_256::<GRID_SIZE>(),
-                color_space,
-                is_linear,
+                source_color_space,
+                destination_color_space,
             }),
             #[cfg(feature = "options")]
             BarycentricWeightScale::High => Arc::new(TransformLut3x4::<
@@ -234,8 +242,8 @@ where
                 _phantom1: PhantomData,
                 interpolation_method: options.interpolation_method,
                 weights: BarycentricWeight::<f32>::create_binned::<GRID_SIZE, BINS>(),
-                color_space,
-                is_linear,
+                source_color_space,
+                destination_color_space,
             }),
         },
         Layout::Rgba => match options.barycentric_weight_scale {
@@ -253,8 +261,8 @@ where
                 _phantom1: PhantomData,
                 interpolation_method: options.interpolation_method,
                 weights: BarycentricWeight::<f32>::create_ranged_256::<GRID_SIZE>(),
-                color_space,
-                is_linear,
+                source_color_space,
+                destination_color_space,
             }),
             #[cfg(feature = "options")]
             BarycentricWeightScale::High => Arc::new(TransformLut3x4::<
@@ -271,10 +279,49 @@ where
                 _phantom1: PhantomData,
                 interpolation_method: options.interpolation_method,
                 weights: BarycentricWeight::<f32>::create_binned::<GRID_SIZE, BINS>(),
-                color_space,
-                is_linear,
+                source_color_space,
+                destination_color_space,
             }),
         },
         _ => unimplemented!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Linear interpolation means tetrahedral for CMYK only, other 4 inks get
+    /// what was asked for.
+    #[test]
+    fn linear_is_tetrahedral_for_cmyk_only() {
+        // A table of 2 nodes an axis: all inks are `x * y` at the nodes.
+        let mut lut = vec![0f32; 2 * 2 * 2 * 4];
+        lut[(4 + 2) * 4..].fill(1.);
+        let convert = |destination, interpolation_method| {
+            let options = TransformOptions {
+                interpolation_method,
+                ..Default::default()
+            };
+            let transform = make_transform_3x4::<u8, 2, 8, 256>(
+                Layout::Rgb,
+                lut.clone(),
+                options,
+                DataColorSpace::Rgb,
+                destination,
+            );
+            let mut dst = [0u8; 4];
+            transform.transform(&[128, 128, 128], &mut dst).unwrap();
+            dst[0]
+        };
+        use InterpolationMethod::Linear;
+        // Half of the diagonal by tetrahedrons, a quarter by the trilinear one.
+        assert_eq!(convert(DataColorSpace::Cmyk, Linear), 128);
+        assert_eq!(convert(DataColorSpace::Color4, Linear), 64);
+        #[cfg(feature = "options")]
+        assert_eq!(
+            convert(DataColorSpace::Color4, InterpolationMethod::Tetrahedral),
+            128
+        );
     }
 }

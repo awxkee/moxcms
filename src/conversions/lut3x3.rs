@@ -27,13 +27,15 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "lut")]
+use crate::conversions::grid_resampler::GridResampler;
 #[cfg(feature = "any_to_any")]
 use crate::conversions::katana::{KatanaFinalStage, KatanaInitialStage};
+use crate::conversions::lut3x4::create_lut3_samples_norm;
 use crate::err::{MalformedSize, try_vec};
 use crate::matrix::{Matrix3f, Vector3f};
 use crate::profile::LutDataType;
 use crate::safe_math::{SafeMul, SafePowi};
-use crate::trc::lut_interp_linear_float;
+use crate::trc::{lut_interp_linear_float, lut_interp_linear_float_all};
 use crate::*;
 #[cfg(feature = "any_to_any")]
 use num_traits::AsPrimitive;
@@ -161,6 +163,39 @@ pub(crate) fn create_lut3x3(
 
     let lut_stage = stage_lut_3x3(lut, options, input_color_space, is_input_pcs)?;
     lut_stage.transform(src, &mut dest)?;
+    Ok(dest)
+}
+
+/// The table sampled on a regular grid of `SAMPLES` nodes an axis, the first input
+/// is the outermost one.
+pub(crate) fn create_lut3x3_grid<const SAMPLES: usize>(
+    lut: &LutDataType,
+    options: TransformOptions,
+    input_color_space: DataColorSpace,
+    is_input_pcs: bool,
+) -> Result<Vec<f32>, CmsError> {
+    if lut.num_input_channels != 3 || lut.num_output_channels != 3 {
+        return Err(CmsError::UnsupportedProfileConnection);
+    }
+    let lut = make_lut_3x3(lut, options, input_color_space, is_input_pcs)?;
+    let mut dest = try_vec![0.; SAMPLES * SAMPLES * SAMPLES * 3];
+
+    // Inputs of the table are on a regular grid too, unless a matrix mixes them first.
+    let curves = lut.input.iter().chain(lut.gamma.iter());
+    let on_grid = !lut.has_matrix && curves.clone().all(|curve| !curve.is_empty());
+    let size = [lut.grid_size as usize; 3];
+    let curve =
+        |axis: usize, values: &mut [f32]| lut_interp_linear_float_all(values, &lut.input[axis]);
+    if on_grid
+        && let Some(mut grid) =
+            GridResampler::new(&size, SAMPLES, false, lut.interpolation_method, curve)?
+    {
+        grid.set_output_curves(lut.gamma);
+        grid.whole(&lut.clut, &mut dest)?;
+        return Ok(dest);
+    }
+
+    lut.transform(&create_lut3_samples_norm::<SAMPLES>(), &mut dest)?;
     Ok(dest)
 }
 
@@ -793,5 +828,51 @@ mod tests {
             "Expected 0.6 without matrix but got {}",
             dst_vec[2]
         );
+    }
+
+    /// The resampled grid must be the grid that the stage makes node by node.
+    #[test]
+    fn grid_matches_stage() {
+        const SAMPLES: usize = 9;
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as u16
+        };
+        for grid in [2u8, 5] {
+            let g = grid as usize;
+            let lut = LutDataType {
+                num_input_channels: 3,
+                num_output_channels: 3,
+                num_clut_grid_points: grid,
+                matrix: Matrix3d::IDENTITY,
+                num_input_table_entries: 7,
+                num_output_table_entries: 5,
+                // Input curves are not monotonic.
+                input_table: LutStore::Store16((0..3 * 7).map(|_| rnd()).collect()),
+                clut_table: LutStore::Store16((0..g * g * g * 3).map(|_| rnd()).collect()),
+                output_table: LutStore::Store16((0..3 * 5).map(|_| rnd()).collect()),
+                lut_type: LutType::Lut16,
+            };
+            for interpolation_method in crate::conversions::grid_resampler::all_methods() {
+                let options = TransformOptions {
+                    interpolation_method,
+                    ..Default::default()
+                };
+                let samples = create_lut3_samples_norm::<SAMPLES>();
+                let expected = create_lut3x3(&lut, &samples, options, DataColorSpace::Rgb, false);
+                let grid = create_lut3x3_grid::<SAMPLES>(&lut, options, DataColorSpace::Rgb, false);
+                let (grid, expected) = (grid.unwrap(), expected.unwrap());
+                assert_eq!(grid.len(), expected.len());
+                for (i, (a, b)) in grid.iter().zip(expected.iter()).enumerate() {
+                    assert!(
+                        (a - b).abs() < 1e-4,
+                        "{interpolation_method:?}, node value {i}: {a} != {b}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -55,6 +55,7 @@
     feature(stdarch_aarch64_sve)
 )]
 
+mod backend;
 mod chad;
 mod cicp;
 mod conversions;

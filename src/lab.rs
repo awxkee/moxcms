@@ -26,7 +26,8 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use crate::mlaf::{fmla, mlaf};
+use crate::backend::{Backend, Generic};
+use crate::mlaf::mlaf;
 use crate::{Chromaticity, LCh, Xyz};
 use pxfm::f_cbrtf;
 
@@ -78,6 +79,12 @@ impl Lab {
     /// Converts to CIE Lab from CIE XYZ for PCS encoding
     #[inline]
     pub fn from_pcs_xyz(xyz: Xyz) -> Self {
+        Self::from_pcs_xyz_in(Generic, xyz)
+    }
+
+    /// [Self::from_pcs_xyz] for the kernels that take a [Backend].
+    #[inline(always)]
+    pub(crate) fn from_pcs_xyz_in(backend: impl Backend, xyz: Xyz) -> Self {
         const WP: Xyz = Chromaticity::D50.to_xyz();
         let device_x = (xyz.x as f64 * (1.0f64 + 32767.0f64 / 32768.0f64) / WP.x as f64) as f32;
         let device_y = (xyz.y as f64 * (1.0f64 + 32767.0f64 / 32768.0f64) / WP.y as f64) as f32;
@@ -87,7 +94,7 @@ impl Lab {
         let fy = f(device_y);
         let fz = f(device_z);
 
-        let lb = mlaf(-16.0, 116.0, fy);
+        let lb = backend.mla(-16.0, 116.0, fy);
         let a = 500.0 * (fx - fy);
         let b = 200.0 * (fy - fz);
 
@@ -119,17 +126,23 @@ impl Lab {
     /// Converts CIE [Lab] into CIE [Xyz] for PCS encoding
     #[inline]
     pub fn to_pcs_xyz(self) -> Xyz {
+        self.to_pcs_xyz_in(Generic)
+    }
+
+    /// [Self::to_pcs_xyz] for the kernels that take a [Backend].
+    #[inline(always)]
+    pub(crate) fn to_pcs_xyz_in(self, backend: impl Backend) -> Xyz {
         let device_l = self.l * 100.0;
-        let device_a = fmla(self.a, 255.0, -128.0);
-        let device_b = fmla(self.b, 255.0, -128.0);
+        let device_a = backend.mla(-128.0, self.a, 255.0);
+        let device_b = backend.mla(-128.0, self.b, 255.0);
 
         let y = (device_l + 16.0) / 116.0;
 
         const WP: Xyz = Chromaticity::D50.to_xyz();
 
-        let x = f_1(mlaf(y, 0.002, device_a)) * WP.x;
+        let x = f_1(backend.mla(y, 0.002, device_a)) * WP.x;
         let y1 = f_1(y) * WP.y;
-        let z = f_1(mlaf(y, -0.005, device_b)) * WP.z;
+        let z = f_1(backend.mla(y, -0.005, device_b)) * WP.z;
 
         let x = (x as f64 / (1.0f64 + 32767.0f64 / 32768.0f64)) as f32;
         let y = (y1 as f64 / (1.0f64 + 32767.0f64 / 32768.0f64)) as f32;

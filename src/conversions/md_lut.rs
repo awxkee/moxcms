@@ -207,6 +207,35 @@ where
         let s1 = s0.mla(c2, T::from(ry));
         s1.mla(c3, T::from(rz))
     }
+
+    #[inline(never)]
+    fn trilinear(&self, src: Vector3i, src_next: Vector3i, w: Vector3f) -> T {
+        let [x, y, z] = src.v;
+        let [x_n, y_n, z_n] = src_next.v;
+
+        let rx = T::from(w.v[0]);
+        let ry = T::from(w.v[1]);
+        let rz = T::from(w.v[2]);
+
+        let c00 = lerp(self.fetch.fetch(x, y, z), self.fetch.fetch(x_n, y, z), rx);
+        let c10 = lerp(
+            self.fetch.fetch(x, y_n, z),
+            self.fetch.fetch(x_n, y_n, z),
+            rx,
+        );
+        let c01 = lerp(
+            self.fetch.fetch(x, y, z_n),
+            self.fetch.fetch(x_n, y, z_n),
+            rx,
+        );
+        let c11 = lerp(
+            self.fetch.fetch(x, y_n, z_n),
+            self.fetch.fetch(x_n, y_n, z_n),
+            rx,
+        );
+
+        lerp(lerp(c00, c10, ry), lerp(c01, c11, ry), rz)
+    }
 }
 
 impl MultidimensionalLut {
@@ -215,22 +244,17 @@ impl MultidimensionalLut {
         let mut grid_strides = [1u32; 16];
         let mut grid_filling_size = [1u32; 16];
 
-        for (ink, dst_stride) in grid_strides.iter_mut().take(input_inks - 1).enumerate() {
-            let mut stride = 1u32;
-            let how_many = input_inks.saturating_sub(ink).saturating_sub(1);
-            for &grid_stride in grid_size.iter().take(how_many) {
-                stride *= grid_stride as u32;
-            }
-            *dst_stride = stride;
+        // The first input is the outermost axis: a step of an axis is
+        // the number of nodes of all the axes after it.
+        let nodes_after = |ink: usize| -> u32 {
+            let sizes = grid_size.iter().take(input_inks).skip(ink + 1);
+            sizes.fold(1u32, |nodes, &size| nodes.saturating_mul(size as u32))
+        };
+        for (ink, dst_stride) in grid_strides.iter_mut().take(input_inks).enumerate() {
+            *dst_stride = nodes_after(ink);
         }
-
         for (ink, dst_stride) in grid_filling_size.iter_mut().take(input_inks).enumerate() {
-            let mut stride = output_inks as u32;
-            let how_many = input_inks.saturating_sub(ink).saturating_sub(1);
-            for &grid_stride in grid_size.iter().take(how_many) {
-                stride *= grid_stride as u32;
-            }
-            *dst_stride = stride;
+            *dst_stride = nodes_after(ink).saturating_mul(output_inks as u32);
         }
 
         let mut grid_strides_f = [0f32; 16];
@@ -329,16 +353,35 @@ pub(crate) fn linear_3i_vec3f_direct<const N: usize>(
     arr: &[f32],
     inputs: &[f32],
 ) -> NVector<f32, N> {
-    linear_3i_vec3f(lut, arr, inputs[0], inputs[1], inputs[2])
+    let (cube, src, src_next, weights) = locate_3i(lut, arr, inputs[0], inputs[1], inputs[2]);
+    cube.tetra(src, src_next, weights)
 }
 
-fn linear_3i_vec3f<const N: usize>(
+fn trilinear_3i_vec3f<const N: usize>(
     lut: &MultidimensionalLut,
     arr: &[f32],
     x: f32,
     y: f32,
     z: f32,
 ) -> NVector<f32, N> {
+    let (cube, src, src_next, weights) = locate_3i(lut, arr, x, y, z);
+    cube.trilinear(src, src_next, weights)
+}
+
+/// Finds the grid cell of a 3-input table that holds the point, and the position in that cell.
+#[inline(always)]
+fn locate_3i<'a, const N: usize>(
+    lut: &MultidimensionalLut,
+    arr: &'a [f32],
+    x: f32,
+    y: f32,
+    z: f32,
+) -> (
+    FastCube<NVector<f32, N>, ArrayFetchVectorN<'a>>,
+    Vector3i,
+    Vector3i,
+    Vector3f,
+) {
     let lin_x = x.max(0.0).min(1.0);
     let lin_y = y.max(0.0).min(1.0);
     let lin_z = z.max(0.0).min(1.0);
@@ -380,7 +423,7 @@ fn linear_3i_vec3f<const N: usize>(
         _phantom: PhantomData,
     };
 
-    fast_cube.tetra(src_x, src_next, weights)
+    (fast_cube, src_x, src_next, weights)
 }
 
 pub(crate) fn linear_1i_vec3f<const N: usize>(
@@ -624,8 +667,12 @@ pub(crate) fn linear_15i_vec3f<const N: usize>(
     linear_n_i_vec3f::<N, 14, FHandle<N>>(lut, arr, inputs, f)
 }
 
+/// Interpolates a table indexed by the PCS.
+///
+/// Lab and XYZ tables are always interpolated trilinearly, see
+/// [`TransformOptions::interpolation_method`](crate::TransformOptions::interpolation_method).
 #[inline(never)]
-pub(crate) fn tetra_3i_to_any_vec(
+pub(crate) fn trilinear_3i_to_any_vec(
     lut: &MultidimensionalLut,
     arr: &[f32],
     x: f32,
@@ -636,93 +683,250 @@ pub(crate) fn tetra_3i_to_any_vec(
 ) {
     match inks {
         1 => {
-            let vec3 = linear_3i_vec3f::<1>(lut, arr, x, y, z);
+            let vec3 = trilinear_3i_vec3f::<1>(lut, arr, x, y, z);
             dst[0] = vec3.v[0];
         }
         2 => {
-            let vec3 = linear_3i_vec3f::<2>(lut, arr, x, y, z);
+            let vec3 = trilinear_3i_vec3f::<2>(lut, arr, x, y, z);
             for (dst, src) in dst.iter_mut().zip(vec3.v.iter()) {
                 *dst = *src;
             }
         }
         3 => {
-            let vec3 = linear_3i_vec3f::<3>(lut, arr, x, y, z);
+            let vec3 = trilinear_3i_vec3f::<3>(lut, arr, x, y, z);
             for (dst, src) in dst.iter_mut().zip(vec3.v.iter()) {
                 *dst = *src;
             }
         }
         4 => {
-            let vec3 = linear_3i_vec3f::<4>(lut, arr, x, y, z);
+            let vec3 = trilinear_3i_vec3f::<4>(lut, arr, x, y, z);
             for (dst, src) in dst.iter_mut().zip(vec3.v.iter()) {
                 *dst = *src;
             }
         }
         5 => {
-            let vec3 = linear_3i_vec3f::<5>(lut, arr, x, y, z);
+            let vec3 = trilinear_3i_vec3f::<5>(lut, arr, x, y, z);
             for (dst, src) in dst.iter_mut().zip(vec3.v.iter()) {
                 *dst = *src;
             }
         }
         6 => {
-            let vec3 = linear_3i_vec3f::<6>(lut, arr, x, y, z);
+            let vec3 = trilinear_3i_vec3f::<6>(lut, arr, x, y, z);
             for (dst, src) in dst.iter_mut().zip(vec3.v.iter()) {
                 *dst = *src;
             }
         }
         7 => {
-            let vec3 = linear_3i_vec3f::<7>(lut, arr, x, y, z);
+            let vec3 = trilinear_3i_vec3f::<7>(lut, arr, x, y, z);
             for (dst, src) in dst.iter_mut().zip(vec3.v.iter()) {
                 *dst = *src;
             }
         }
         8 => {
-            let vec3 = linear_3i_vec3f::<8>(lut, arr, x, y, z);
+            let vec3 = trilinear_3i_vec3f::<8>(lut, arr, x, y, z);
             for (dst, src) in dst.iter_mut().zip(vec3.v.iter()) {
                 *dst = *src;
             }
         }
         9 => {
-            let vec3 = linear_3i_vec3f::<9>(lut, arr, x, y, z);
+            let vec3 = trilinear_3i_vec3f::<9>(lut, arr, x, y, z);
             for (dst, src) in dst.iter_mut().zip(vec3.v.iter()) {
                 *dst = *src;
             }
         }
         10 => {
-            let vec3 = linear_3i_vec3f::<10>(lut, arr, x, y, z);
+            let vec3 = trilinear_3i_vec3f::<10>(lut, arr, x, y, z);
             for (dst, src) in dst.iter_mut().zip(vec3.v.iter()) {
                 *dst = *src;
             }
         }
         11 => {
-            let vec3 = linear_3i_vec3f::<11>(lut, arr, x, y, z);
+            let vec3 = trilinear_3i_vec3f::<11>(lut, arr, x, y, z);
             for (dst, src) in dst.iter_mut().zip(vec3.v.iter()) {
                 *dst = *src;
             }
         }
         12 => {
-            let vec3 = linear_3i_vec3f::<12>(lut, arr, x, y, z);
+            let vec3 = trilinear_3i_vec3f::<12>(lut, arr, x, y, z);
             for (dst, src) in dst.iter_mut().zip(vec3.v.iter()) {
                 *dst = *src;
             }
         }
         13 => {
-            let vec3 = linear_3i_vec3f::<13>(lut, arr, x, y, z);
+            let vec3 = trilinear_3i_vec3f::<13>(lut, arr, x, y, z);
             for (dst, src) in dst.iter_mut().zip(vec3.v.iter()) {
                 *dst = *src;
             }
         }
         14 => {
-            let vec3 = linear_3i_vec3f::<14>(lut, arr, x, y, z);
+            let vec3 = trilinear_3i_vec3f::<14>(lut, arr, x, y, z);
             for (dst, src) in dst.iter_mut().zip(vec3.v.iter()) {
                 *dst = *src;
             }
         }
         15 => {
-            let vec3 = linear_3i_vec3f::<15>(lut, arr, x, y, z);
+            let vec3 = trilinear_3i_vec3f::<15>(lut, arr, x, y, z);
             for (dst, src) in dst.iter_mut().zip(vec3.v.iter()) {
                 *dst = *src;
             }
         }
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::conversions::katana::{
+        katana_multi_dimensional_3xn_to_device, katana_output_make_lut_3xn,
+    };
+    use crate::profile::{LutDataType, LutType};
+    use crate::{
+        DataColorSpace, Layout, LutMultidimensionalType, LutStore, Matrix3d, ToneReprCurve,
+        TransformOptions, Vector3d,
+    };
+
+    /// Both katana output stages must interpolate a Lab table trilinearly, as every other
+    /// PCS-indexed table does.
+    #[test]
+    fn katana_output_stages_interpolate_pcs_tables_trilinearly() {
+        const GRID: usize = 3;
+        let node = |x: usize, y: usize, z: usize, ink: usize| -> u16 {
+            (((x * 7 + y * 13 + z * 29 + ink * 5) as u32).wrapping_mul(2654435761) >> 8) as u16
+        };
+        let points: Vec<[f32; 3]> = (0..1000usize)
+            .map(|i| [i % 10, i / 10 % 10, i / 100].map(|v| v as f32 / 9.))
+            .collect();
+
+        for (color_space, layout) in [
+            (DataColorSpace::Gray, Layout::Gray),
+            (DataColorSpace::Color2, Layout::GrayAlpha),
+            (DataColorSpace::Rgb, Layout::Rgb),
+            (DataColorSpace::Cmyk, Layout::Rgba),
+            (DataColorSpace::Color5, Layout::Inks5),
+        ] {
+            let inks = layout.channels();
+            let mut clut = Vec::new();
+            for x in 0..GRID {
+                for y in 0..GRID {
+                    for z in 0..GRID {
+                        clut.extend((0..inks).map(|ink| node(x, y, z, ink)));
+                    }
+                }
+            }
+            let clut = LutStore::Store16(clut);
+
+            let lut = LutDataType {
+                num_input_channels: 3,
+                num_output_channels: inks as u8,
+                num_clut_grid_points: GRID as u8,
+                matrix: Matrix3d::IDENTITY,
+                num_input_table_entries: 2,
+                num_output_table_entries: 2,
+                input_table: LutStore::Store16([0, 65535].repeat(3)),
+                clut_table: clut.clone(),
+                output_table: LutStore::Store16([0, 65535].repeat(inks)),
+                lut_type: LutType::Lut16,
+            };
+            let mut grid_points = [0u8; 16];
+            grid_points[..3].fill(GRID as u8);
+            let mba = LutMultidimensionalType {
+                num_input_channels: 3,
+                num_output_channels: inks as u8,
+                grid_points,
+                clut: Some(clut),
+                a_curves: vec![ToneReprCurve::Lut(Vec::new()); inks],
+                b_curves: vec![ToneReprCurve::Lut(Vec::new()); 3],
+                m_curves: vec![],
+                matrix: Matrix3d::IDENTITY,
+                bias: Vector3d::default(),
+            };
+            let options = TransformOptions::default();
+            let stages = [
+                katana_output_make_lut_3xn::<f32>(
+                    layout,
+                    &lut,
+                    options,
+                    color_space,
+                    DataColorSpace::Lab,
+                    true,
+                    1,
+                )
+                .unwrap(),
+                katana_multi_dimensional_3xn_to_device::<f32>(
+                    layout,
+                    &mba,
+                    options,
+                    color_space,
+                    1,
+                )
+                .unwrap(),
+            ];
+
+            for (name, stage) in ["lut16", "mBA"].into_iter().zip(stages) {
+                let mut got = vec![0f32; points.len() * inks];
+                stage
+                    .to_output(&mut points.as_flattened().to_vec(), &mut got)
+                    .unwrap();
+                for (point, got) in points.iter().zip(got.chunks_exact(inks)) {
+                    let cell = point.map(|v| ((v * (GRID - 1) as f32) as usize).min(GRID - 2));
+                    let t: [f32; 3] =
+                        std::array::from_fn(|i| point[i] * (GRID - 1) as f32 - cell[i] as f32);
+                    for (ink, got) in got.iter().enumerate() {
+                        let mut want = 0f32;
+                        for corner in 0..8usize {
+                            let up: [usize; 3] = std::array::from_fn(|i| corner >> i & 1);
+                            let weight: f32 = (0..3)
+                                .map(|i| if up[i] == 1 { t[i] } else { 1. - t[i] })
+                                .product();
+                            let value =
+                                node(cell[0] + up[0], cell[1] + up[1], cell[2] + up[2], ink);
+                            want += weight * value as f32 / 65535.;
+                        }
+                        assert!(
+                            (got - want).abs() < 1e-4,
+                            "{name} {color_space:?} at {point:?}, ink {ink}: {got}, expected {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The first input is the outermost axis, whatever the sizes of the axes are.
+    #[test]
+    fn unequal_grid_sizes_keep_axes_apart() {
+        use super::{MultidimensionalLut, linear_3i_vec3f_direct, linear_5i_vec3f};
+        for sizes in [
+            &[2u8, 3, 4][..],
+            &[4, 3, 2],
+            &[2, 3, 4, 3, 2],
+            &[3, 2, 2, 4, 5],
+        ] {
+            let n = sizes.len();
+            let mut grid = [0u8; 16];
+            grid[..n].copy_from_slice(sizes);
+            let lut = MultidimensionalLut::new(grid, n, 3);
+            // A node holds its position along the first, the second and the last axis.
+            let nodes: usize = sizes.iter().map(|&size| size as usize).product();
+            let mut table = Vec::new();
+            for node in 0..nodes {
+                let mut rest = node;
+                let mut at = vec![0f32; n];
+                for (at, &size) in at.iter_mut().zip(sizes).rev() {
+                    *at = (rest % size as usize) as f32 / (size - 1) as f32;
+                    rest /= size as usize;
+                }
+                table.extend([at[0], at[1], at[n - 1]]);
+            }
+            for point in 0..1usize << n {
+                let inputs: Vec<f32> = (0..n).map(|i| (point >> i & 1) as f32).collect();
+                let got = match n {
+                    3 => linear_3i_vec3f_direct::<3>(&lut, &table, &inputs),
+                    _ => linear_5i_vec3f::<3>(&lut, &table, &inputs),
+                };
+                let expected = [inputs[0], inputs[1], inputs[n - 1]];
+                assert_eq!(got.v, expected, "{sizes:?} at {inputs:?}");
+            }
+        }
     }
 }

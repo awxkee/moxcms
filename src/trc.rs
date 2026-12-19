@@ -26,10 +26,11 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+use crate::backend::{Backend, Generic, Kernel, dispatch};
 use crate::cicp::create_rec709_parametric;
 use crate::gamma::{bounded_dirty_powf, dirty_powf_bounds};
 use crate::helpers::boxed_array;
-use crate::mlaf::{mlaf, neg_mlaf};
+use crate::mlaf::mlaf;
 use crate::transform::PointeeSizeExpressible;
 use crate::writer::FloatToFixedU8Fixed8;
 use crate::{CmsError, ColorProfile, DataColorSpace, Rgb, TransferCharacteristics};
@@ -432,14 +433,39 @@ fn linear_forward_table<T: PointeeSizeExpressible, const N: usize, const BIT_DEP
 
 #[inline(always)]
 pub(crate) fn lut_interp_linear_float(x: f32, table: &[f32]) -> f32 {
-    let value = x.min(1.).max(0.) * (table.len() - 1) as f32;
+    lut_interp_linear_float_in(Generic, x, table)
+}
 
-    let upper: i32 = value.ceil() as i32;
-    let lower: i32 = value.floor() as i32;
+/// [lut_interp_linear_float] for the kernels that take a [Backend].
+#[inline(always)]
+pub(crate) fn lut_interp_linear_float_in(backend: impl Backend, x: f32, table: &[f32]) -> f32 {
+    let last = table.len() - 1;
+    let value = x.min(1.).max(0.) * last as f32;
 
-    let diff = upper as f32 - value;
-    let tu = table[upper as usize];
-    mlaf(neg_mlaf(tu, tu, diff), table[lower as usize], diff)
+    let lower = backend.floor(value) as usize;
+    // At an entry of the table the weight of the upper one is zero: any entry does.
+    let upper = (lower + 1).min(last);
+
+    let diff = (lower + 1) as f32 - value;
+    let tu = table[upper];
+    backend.mla(backend.neg_mla(tu, tu, diff), table[lower], diff)
+}
+
+/// [lut_interp_linear_float] of every value, in place, with the backend that
+/// the processor has. The table is not empty.
+#[cfg_attr(not(feature = "lut"), allow(dead_code))]
+pub(crate) fn lut_interp_linear_float_all(values: &mut [f32], table: &[f32]) {
+    struct All<'a>(&'a mut [f32], &'a [f32]);
+    impl Kernel for All<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn run(self, backend: impl Backend) {
+            for value in self.0 {
+                *value = lut_interp_linear_float_in(backend, *value, self.1);
+            }
+        }
+    }
+    dispatch(All(values, table))
 }
 
 pub(crate) fn lut_interp_linear(input_value: f64, table: &[u16]) -> f32 {
@@ -450,8 +476,10 @@ pub(crate) fn lut_interp_linear(input_value: f64, table: &[u16]) -> f32 {
 
     input_value *= (table.len() - 1) as f64;
 
-    let upper: i32 = input_value.ceil() as i32;
-    let lower: i32 = input_value.floor() as i32;
+    // Floor and ceil of a value an `i32` holds, without a call for them.
+    let whole = input_value as i32;
+    let upper: i32 = whole.saturating_add(((whole as f64) < input_value) as i32);
+    let lower: i32 = whole.saturating_sub(((whole as f64) > input_value) as i32);
     let w0 = table[(upper as usize).min(table.len() - 1)] as f64;
     let w1 = 1. - (upper as f64 - input_value);
     let w2 = table[(lower as usize).min(table.len() - 1)] as f64;
@@ -562,7 +590,7 @@ where
     f32: AsPrimitive<T>,
 {
     let max_range = if T::FINITE {
-        (1f64 / ((N - 1) as f64 / (1 << bit_depth) as f64)) as f32
+        (((1 << bit_depth) - 1) as f64 / (N - 1) as f64) as f32
     } else {
         (1f64 / ((N - 1) as f64)) as f32
     };
@@ -1536,6 +1564,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lut_interp_linear_floors_as_std() {
+        let table: Vec<u16> = (0..9u32).map(|i| (i * i * 1000) as u16).collect();
+        let reference = |x: f64| {
+            let x = x * (table.len() - 1) as f64;
+            let (upper, lower) = (x.ceil() as i32, x.floor() as i32);
+            let w0 = table[(upper as usize).min(table.len() - 1)] as f64;
+            let w2 = table[(lower as usize).min(table.len() - 1)] as f64;
+            let w3 = upper as f64 - x;
+            (mlaf(w2 * w3, w0, 1. - w3) as f32) * (1.0 / 65535.0)
+        };
+        let special = [-1e30, -3.7, -1., -0.3, 0., 0.125, 0.5, 1., 1.3, 9., 1e30];
+        for x in (0..=4000).map(|i| i as f64 / 4000.).chain(special) {
+            assert_eq!(lut_interp_linear(x, &table), reference(x), "{x}");
+        }
+        assert_eq!(
+            lut_interp_linear(f64::NAN, &table).to_bits(),
+            reference(f64::NAN).to_bits()
+        );
+    }
+    use crate::{Layout, TransformOptions};
+
+    #[test]
     fn test_pure_gamma_lut_black() {
         // https://github.com/awxkee/moxcms/issues/227: ProPhoto `curv` with one entry, gamma 461/256.
         let curve = ToneReprCurve::Lut(vec![461]);
@@ -1562,5 +1612,40 @@ mod tests {
         // Linearization of 1e-30 is below the normal range, of 1e22 above it.
         assert_eq!(evaluators[0].0.evaluate_value(1e-30), 0.);
         assert_eq!(evaluators[0].0.evaluate_value(1e22), f32::INFINITY);
+    }
+
+    #[test]
+    fn test_linear_curve_white_stays_in_bit_depth() {
+        // Empty `curv` is identity, white must map to the maximum code value and not above it.
+        let src = ColorProfile::new_srgb();
+        let mut dst = ColorProfile::new_srgb();
+        dst.cicp = None;
+        let curve = ToneReprCurve::Lut(vec![]);
+        dst.red_trc = Some(curve.clone());
+        dst.green_trc = Some(curve.clone());
+        dst.blue_trc = Some(curve);
+
+        macro_rules! check_white {
+            ($create: ident, $max: expr, $options: expr) => {
+                let white = [$max; 16 * 3];
+                let mut output = [0; 16 * 3];
+                src.$create(Layout::Rgb, &dst, Layout::Rgb, $options)
+                    .unwrap()
+                    .transform(&white, &mut output)
+                    .unwrap();
+                assert_eq!(output, white, stringify!($create));
+            };
+        }
+
+        for prefer_fixed_point in [false, true] {
+            let options = TransformOptions {
+                prefer_fixed_point,
+                ..Default::default()
+            };
+            check_white!(create_transform_8bit, 255u8, options);
+            check_white!(create_transform_10bit, 1023u16, options);
+            check_white!(create_transform_12bit, 4095u16, options);
+            check_white!(create_transform_16bit, 65535u16, options);
+        }
     }
 }

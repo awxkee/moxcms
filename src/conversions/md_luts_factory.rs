@@ -29,12 +29,13 @@
 use crate::conversions::LutBarycentricReduction;
 use crate::conversions::katana::{
     CopyAlphaStage, InjectAlphaStage, Katana, KatanaInitialStage, KatanaIntermediateStage,
-    KatanaPostFinalizationStage, KatanaStageLabToXyz, KatanaStageXyzToLab, alpha_channel_index,
+    KatanaPostFinalizationStage, KatanaStageLabToXyz, KatanaStageXyzToLab,
     katana_create_rgb_lin_lut, katana_input_make_lut_nx3, katana_multi_dimensional_3xn_to_device,
     katana_multi_dimensional_nx3_to_pcs, katana_output_make_lut_3xn, katana_pcs_lab_v2_to_v4,
     katana_pcs_lab_v4_to_v2, katana_prepare_inverse_lut_rgb_xyz,
 };
 use crate::conversions::lut3x3::katana_input_stage_lut_3x3;
+use crate::transform::alpha_channel_index;
 use crate::{
     CmsError, ColorProfile, DataColorSpace, GammaLutInterpolate, Layout, LutWarehouse,
     PointeeSizeExpressible, ProfileClass, TransformExecutor, TransformOptions,

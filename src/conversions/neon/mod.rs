@@ -35,7 +35,6 @@ mod rgb_xyz_opt;
 mod rgb_xyz_opt_u8;
 mod rgb_xyz_q1_30_opt;
 mod rgb_xyz_q2_13_opt;
-mod rgb_xyz_q2_13_u8;
 mod t_lut3_to_3;
 mod t_lut3_to_3_q0_15;
 
@@ -51,8 +50,6 @@ pub(crate) use rgb_xyz_opt_u8::TransformShaperRgbOptNeonU8;
 pub(crate) use rgb_xyz_q1_30_opt::TransformShaperQ1_30NeonOpt;
 #[cfg(feature = "neon_shaper_fixed_point_paths")]
 pub(crate) use rgb_xyz_q2_13_opt::TransformShaperQ2_13NeonOpt;
-#[cfg(feature = "neon_shaper_fixed_point_paths")]
-pub(crate) use rgb_xyz_q2_13_u8::TransformShaperQ2_13NeonU8;
 #[cfg(feature = "neon_luts")]
 pub(crate) use t_lut3_to_3::NeonLut3x3Factory;
 

@@ -31,164 +31,82 @@ use crate::err::try_vec;
 use crate::{CmsError, Layout, TransformExecutor};
 use std::sync::Arc;
 
-pub(crate) struct FromCmykaInterceptor<T> {
-    pub(crate) intercept: Arc<dyn TransformExecutor<T> + Send + Sync>,
-    pub(crate) target_layout: Layout,
-}
-
-impl<T> FromCmykaInterceptor<T> {
-    pub(crate) fn install(
-        intercept: Arc<dyn TransformExecutor<T> + Send + Sync>,
-        target_layout: Layout,
-    ) -> Self {
-        Self {
-            intercept,
-            target_layout,
-        }
-    }
-}
-
-impl<T: Clone + Copy + Default> TransformExecutor<T> for FromCmykaInterceptor<T> {
-    fn transform(&self, src: &[T], dst: &mut [T]) -> Result<(), CmsError> {
-        if !src.len().is_multiple_of(5) {
-            return Err(CmsError::LaneMultipleOfChannels);
-        }
-        if !dst.len().is_multiple_of(self.target_layout.channels()) {
-            return Err(CmsError::LaneMultipleOfChannels);
-        }
-        if src.len() / 5 != dst.len() / self.target_layout.channels() {
-            return Err(CmsError::LaneSizeMismatch);
-        }
-        if self.target_layout != Layout::Rgb
-            && self.target_layout != Layout::Rgba
-            && self.target_layout != Layout::Cmyka
-        {
-            return Err(CmsError::UnsupportedProfileConnection);
-        }
-        // just straightforward deinterleaving and then copying to the target, or ignore
-        let samples = src.len() / 5;
-
-        let mut src_scratch = try_vec![T::default(); samples * 4];
-
-        for (dst, src) in src_scratch
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(src.as_chunks::<5>().0.iter())
-        {
-            dst[0] = src[0];
-            dst[1] = src[1];
-            dst[2] = src[2];
-            dst[3] = src[3];
-        }
-
-        self.intercept.transform(&src_scratch, dst)?;
-
-        if self.target_layout == Layout::Rgba {
-            for (dst, src) in dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<5>().0.iter())
-            {
-                dst[3] = src[4];
-            }
-        } else if self.target_layout == Layout::Cmyka {
-            for (dst, src) in dst
-                .as_chunks_mut::<5>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<5>().0.iter())
-            {
-                dst[4] = src[4];
-            }
-        }
-
-        Err(CmsError::UnsupportedProfileConnection)
-    }
-}
-
-pub(crate) struct ToCmykaInterceptor<T> {
-    pub(crate) intercept: Arc<dyn TransformExecutor<T> + Send + Sync>,
+/// Adds `Layout::Cmyka` support on top of an executor that knows only plain 4-ink data.
+///
+/// At least one of the layouts is `Layout::Cmyka`, for that side `executor` was created
+/// with `Layout::Rgba`.
+pub(crate) struct CmykaInterceptor<T> {
+    pub(crate) executor: Arc<dyn TransformExecutor<T> + Send + Sync>,
     pub(crate) src_layout: Layout,
+    pub(crate) dst_layout: Layout,
+    /// Alpha position in the source pixel, if it has one.
+    pub(crate) src_alpha: Option<usize>,
+    /// Alpha position in the destination pixel, if it has one.
+    pub(crate) dst_alpha: Option<usize>,
+    /// Alpha value to write when the source has no alpha.
+    pub(crate) opaque: T,
 }
 
-impl<T> ToCmykaInterceptor<T> {
-    pub(crate) fn install(
-        intercept: Arc<dyn TransformExecutor<T> + Send + Sync>,
-        src_layout: Layout,
-    ) -> Self {
-        Self {
-            intercept,
-            src_layout,
-        }
-    }
-}
-
-impl<T: Clone + Copy + Default> TransformExecutor<T> for ToCmykaInterceptor<T> {
+impl<T: Copy + Default> TransformExecutor<T> for CmykaInterceptor<T> {
     fn transform(&self, src: &[T], dst: &mut [T]) -> Result<(), CmsError> {
-        if !src.len().is_multiple_of(self.src_layout.channels()) {
+        let src_channels = self.src_layout.channels();
+        let dst_channels = self.dst_layout.channels();
+        if !src.len().is_multiple_of(src_channels) || !dst.len().is_multiple_of(dst_channels) {
             return Err(CmsError::LaneMultipleOfChannels);
         }
-        if !dst.len().is_multiple_of(5) {
-            return Err(CmsError::LaneMultipleOfChannels);
-        }
-        if src.len() / self.src_layout.channels() != dst.len() / 5 {
+        let samples = src.len() / src_channels;
+        if samples != dst.len() / dst_channels {
             return Err(CmsError::LaneSizeMismatch);
         }
-        if self.src_layout != Layout::Rgb
-            && self.src_layout != Layout::Rgba
-            && self.src_layout != Layout::Cmyka
-        {
-            return Err(CmsError::UnsupportedProfileConnection);
-        }
-        // just straightforward deinterleaving and then copying to the target, or ignore
-        let samples = dst.len() / 5;
 
-        let mut dst_scratch = try_vec![T::default(); samples * 4];
-
-        if self.src_layout == Layout::Rgba || self.src_layout == Layout::Cmyka {
-            let mut src_scratch = try_vec![T::default(); samples * 4];
-            for (dst, src) in src_scratch
+        let src_inks = if self.src_layout == Layout::Cmyka {
+            let mut inks = try_vec![T::default(); samples * 4];
+            for (inks, src) in inks
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
-                .zip(src.chunks_exact(self.src_layout.channels()))
+                .zip(src.as_chunks::<5>().0.iter())
             {
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
-                dst[3] = src[3];
+                inks.copy_from_slice(&src[..4]);
             }
-            self.intercept.transform(&src_scratch, &mut dst_scratch)?;
-        } else if self.src_layout == Layout::Rgb {
-            let mut src_scratch = try_vec![T::default(); samples * 3];
-            for (dst, src) in src_scratch
-                .as_chunks_mut::<3>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<3>().0.iter())
-            {
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
-            }
+            Some(inks)
+        } else {
+            None
+        };
+        let core_src = src_inks.as_deref().unwrap_or(src);
 
-            self.intercept.transform(&src_scratch, &mut dst_scratch)?;
-        }
-
-        if self.src_layout == Layout::Rgba || self.src_layout == Layout::Cmyka {
-            let cn: usize = self.src_layout.channels();
-            for (dst, src) in dst
+        if self.dst_layout == Layout::Cmyka {
+            let mut dst_inks = try_vec![T::default(); samples * 4];
+            self.executor.transform(core_src, &mut dst_inks)?;
+            for (dst, inks) in dst
                 .as_chunks_mut::<5>()
                 .0
                 .iter_mut()
-                .zip(src.chunks_exact(cn))
+                .zip(dst_inks.as_chunks::<4>().0.iter())
             {
-                dst[4] = src[cn - 1];
+                dst[..4].copy_from_slice(inks);
             }
+        } else {
+            self.executor.transform(core_src, dst)?;
         }
 
-        Err(CmsError::UnsupportedProfileConnection)
+        match (self.src_alpha, self.dst_alpha) {
+            (Some(src_alpha), Some(dst_alpha)) => {
+                for (dst, src) in dst
+                    .chunks_exact_mut(dst_channels)
+                    .zip(src.chunks_exact(src_channels))
+                {
+                    dst[dst_alpha] = src[src_alpha];
+                }
+            }
+            (None, Some(dst_alpha)) => {
+                for dst in dst.chunks_exact_mut(dst_channels) {
+                    dst[dst_alpha] = self.opaque;
+                }
+            }
+            (_, None) => {}
+        }
+
+        Ok(())
     }
 }

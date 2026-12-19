@@ -29,50 +29,21 @@
 #![cfg(feature = "sse_shaper_fixed_point_paths")]
 #[cfg(feature = "in_place")]
 use crate::InPlaceTransformExecutor;
-use crate::conversions::rgb_xyz_q2_13_u8::MatrixShaperU8Q2_13;
-use crate::conversions::simd::x86::_mm_loadu_si128;
+use crate::conversions::rgb_xyz_q2_13_u8::{MatrixShaperU8Q2_13, sum_positions};
 use crate::conversions::simd::x86::{_mm_gamma_rgb_x8, _mm_gamma_rgba_x8};
 use crate::{CmsError, TransformExecutor};
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
 
-pub(crate) struct TransformShaperQ2_13SseU8<
-    const SRC_LAYOUT: u8,
-    const DST_LAYOUT: u8,
-    const PRECISION: i32,
-> {
+pub(crate) struct TransformShaperQ2_13SseU8<const SRC_LAYOUT: u8, const DST_LAYOUT: u8> {
     pub(crate) profile: MatrixShaperU8Q2_13,
 }
 
-impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8, const PRECISION: i32>
-    TransformShaperQ2_13SseU8<SRC_LAYOUT, DST_LAYOUT, PRECISION>
-{
+impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8> TransformShaperQ2_13SseU8<SRC_LAYOUT, DST_LAYOUT> {
     #[target_feature(enable = "sse4.1")]
     fn transform_impl(&self, src: &[u8], dst: &mut [u8]) -> Result<(), CmsError> {
-        let v_max_value = _mm_set1_epi16((self.profile.gamma_lut - 1) as u16 as i16);
         self.profile.transform::<SRC_LAYOUT, DST_LAYOUT>(
             src,
             dst,
-            |r, g, b| {
-                let v = _mm_add_epi32(
-                    _mm_add_epi32(_mm_loadu_si128(r), _mm_loadu_si128(g)),
-                    _mm_loadu_si128(b),
-                );
-                let v = _mm_srai_epi32::<PRECISION>(v);
-                let v = _mm_min_epu16(_mm_packus_epi32(v, v), v_max_value);
-                #[cfg(target_arch = "x86_64")]
-                {
-                    _mm_cvtsi128_si64(v) as u64
-                }
-                #[cfg(target_arch = "x86")]
-                {
-                    let lo = _mm_cvtsi128_si32(v) as u32 as u64;
-                    let hi = _mm_cvtsi128_si32(_mm_srli_si128::<4>(v)) as u32 as u64;
-                    lo | (hi << 32)
-                }
-            },
+            sum_positions,
             |gamma, x, dst| _mm_gamma_rgb_x8(gamma, x, dst),
             Some(|gamma: &_, x: &_, px: &_, opaque, dst: &mut _| {
                 _mm_gamma_rgba_x8(gamma, x, px, opaque, dst)
@@ -83,27 +54,9 @@ impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8, const PRECISION: i32>
     #[cfg(feature = "in_place")]
     #[target_feature(enable = "sse4.1")]
     fn transform_in_place_impl(&self, in_out: &mut [u8]) -> Result<(), CmsError> {
-        let v_max_value = _mm_set1_epi16((self.profile.gamma_lut - 1) as u16 as i16);
         self.profile.transform_in_place::<SRC_LAYOUT>(
             in_out,
-            |r, g, b| {
-                let v = _mm_add_epi32(
-                    _mm_add_epi32(_mm_loadu_si128(r), _mm_loadu_si128(g)),
-                    _mm_loadu_si128(b),
-                );
-                let v = _mm_srai_epi32::<PRECISION>(v);
-                let v = _mm_min_epu16(_mm_packus_epi32(v, v), v_max_value);
-                #[cfg(target_arch = "x86_64")]
-                {
-                    _mm_cvtsi128_si64(v) as u64
-                }
-                #[cfg(target_arch = "x86")]
-                {
-                    let lo = _mm_cvtsi128_si32(v) as u32 as u64;
-                    let hi = _mm_cvtsi128_si32(_mm_srli_si128::<4>(v)) as u32 as u64;
-                    lo | (hi << 32)
-                }
-            },
+            sum_positions,
             |gamma, x, dst| _mm_gamma_rgb_x8(gamma, x, dst),
             Some(|gamma: &_, x: &_, px: &_, opaque, dst: &mut _| {
                 _mm_gamma_rgba_x8(gamma, x, px, opaque, dst)
@@ -112,8 +65,8 @@ impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8, const PRECISION: i32>
     }
 }
 
-impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8, const PRECISION: i32> TransformExecutor<u8>
-    for TransformShaperQ2_13SseU8<SRC_LAYOUT, DST_LAYOUT, PRECISION>
+impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8> TransformExecutor<u8>
+    for TransformShaperQ2_13SseU8<SRC_LAYOUT, DST_LAYOUT>
 {
     fn transform(&self, src: &[u8], dst: &mut [u8]) -> Result<(), CmsError> {
         unsafe { self.transform_impl(src, dst) }
@@ -121,8 +74,8 @@ impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8, const PRECISION: i32> Transform
 }
 
 #[cfg(feature = "in_place")]
-impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8, const PRECISION: i32> InPlaceTransformExecutor<u8>
-    for TransformShaperQ2_13SseU8<SRC_LAYOUT, DST_LAYOUT, PRECISION>
+impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8> InPlaceTransformExecutor<u8>
+    for TransformShaperQ2_13SseU8<SRC_LAYOUT, DST_LAYOUT>
 {
     fn transform(&self, in_out: &mut [u8]) -> Result<(), CmsError> {
         assert_eq!(

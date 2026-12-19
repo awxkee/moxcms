@@ -29,7 +29,7 @@
 use crate::conversions::*;
 use crate::err::CmsError;
 use crate::helpers::boxed_array;
-use crate::interceptors::{FromCmykaInterceptor, ToCmykaInterceptor};
+use crate::interceptors::CmykaInterceptor;
 use crate::trc::GammaLutInterpolate;
 use crate::{ColorProfile, DataColorSpace, LutType, LutWarehouse, RenderingIntent, Vector3f, Xyzd};
 use num_traits::AsPrimitive;
@@ -101,6 +101,10 @@ pub struct TransformOptions {
     /// - Interpolation doesn't shift hues (discards LAB).
     ///
     /// For LAB, XYZ and scene linear RGB `trilinear/quadlinear` always in force.
+    ///
+    /// RGB to CMYK, scene linear RGB included, interpolates tetrahedrally by default, as it is
+    /// noticeably more accurate there, especially for neutrals. [`InterpolationMethod::Linear`]
+    /// means this default too. Other 4 ink destinations get the method that is set.
     pub interpolation_method: InterpolationMethod,
     /// Barycentric weights scale.
     ///
@@ -133,7 +137,7 @@ pub enum InterpolationMethod {
     /// Interpolation by dividing cube into prisms.
     #[cfg(feature = "options")]
     Prism,
-    /// Trilinear/Quadlinear interpolation
+    /// Trilinear/Quadlinear interpolation, except for RGB to CMYK, which is tetrahedral.
     #[default]
     Linear,
 }
@@ -166,6 +170,10 @@ pub type TransformF64Executor = dyn TransformExecutor<f64> + Send + Sync;
 pub enum Layout {
     Rgb = 0,
     Rgba = 1,
+    /// CMYK, or any other 4-ink color space, followed by alpha.
+    ///
+    /// Alpha is copied as is when the other side has one, dropped when it doesn't,
+    /// and opaque when the source doesn't have it. For CMYK without alpha use [`Layout::Rgba`].
     Cmyka = 16,
     Gray = 2,
     GrayAlpha = 3,
@@ -226,6 +234,7 @@ impl Layout {
             Layout::Rgba => 3,
             Layout::Gray => unimplemented!(),
             Layout::GrayAlpha => 1,
+            Layout::Cmyka => 4,
             _ => unimplemented!(),
         }
     }
@@ -237,6 +246,7 @@ impl Layout {
             Layout::Rgba => true,
             Layout::Gray => false,
             Layout::GrayAlpha => true,
+            Layout::Cmyka => true,
             _ => false,
         }
     }
@@ -319,6 +329,20 @@ impl Layout {
             14 => Layout::Inks15,
             _ => unimplemented!(),
         }
+    }
+}
+
+/// Returns the index of the alpha channel for the layout and colour space, if it has one.
+///
+/// `Layout::Rgba` carries alpha only for 3-channel colour spaces. For CMYK and
+/// other 4-ink colour spaces `Layout::Rgba` is plain ink data, and its fourth channel
+/// (e.g. K) must never be read or written as alpha.
+pub(crate) fn alpha_channel_index(layout: Layout, color_space: DataColorSpace) -> Option<usize> {
+    match layout {
+        Layout::Rgba if color_space.is_three_channels() => Some(3),
+        Layout::GrayAlpha if color_space == DataColorSpace::Gray => Some(1),
+        Layout::Cmyka => Some(4),
+        _ => None,
     }
 }
 
@@ -411,26 +435,9 @@ impl ColorProfile {
         dst_layout: Layout,
         options: TransformOptions,
     ) -> Result<Arc<Transform16BitExecutor>, CmsError> {
-        let mut core_src_layout = src_layout;
-        if src_layout == Layout::Cmyka {
-            core_src_layout = Layout::Rgba;
-        }
-        let mut core_dst_layout = dst_layout;
-        if dst_layout == Layout::Cmyka {
-            core_dst_layout = Layout::Rgba;
-        }
-        let handle = self.create_transform_nbit::<u16, 16, 65536, 65536, 65536>(
-            core_src_layout,
-            dst_pr,
-            core_dst_layout,
-            options,
-        )?;
-        if core_src_layout == Layout::Cmyka {
-            return Ok(Arc::new(FromCmykaInterceptor::install(handle, dst_layout)));
-        } else if core_dst_layout == Layout::Cmyka {
-            return Ok(Arc::new(ToCmykaInterceptor::install(handle, dst_layout)));
-        }
-        Ok(handle)
+        self.create_transform_nbit::<u16, 16, 65536, 65536, 65536>(
+            src_layout, dst_pr, dst_layout, options,
+        )
     }
 
     /// Creates transform between source and destination profile
@@ -456,26 +463,9 @@ impl ColorProfile {
         dst_layout: Layout,
         options: TransformOptions,
     ) -> Result<Arc<Transform16BitExecutor>, CmsError> {
-        let mut core_src_layout = src_layout;
-        if src_layout == Layout::Cmyka {
-            core_src_layout = Layout::Rgba;
-        }
-        let mut core_dst_layout = dst_layout;
-        if dst_layout == Layout::Cmyka {
-            core_dst_layout = Layout::Rgba;
-        }
-        let handle = self.create_transform_nbit::<u16, 12, 65536, 16384, 4096>(
-            core_src_layout,
-            dst_pr,
-            core_dst_layout,
-            options,
-        )?;
-        if core_src_layout == Layout::Cmyka {
-            return Ok(Arc::new(FromCmykaInterceptor::install(handle, dst_layout)));
-        } else if core_dst_layout == Layout::Cmyka {
-            return Ok(Arc::new(ToCmykaInterceptor::install(handle, dst_layout)));
-        }
-        Ok(handle)
+        self.create_transform_nbit::<u16, 12, 65536, 16384, 4096>(
+            src_layout, dst_pr, dst_layout, options,
+        )
     }
 
     /// Creates transform between source and destination profile
@@ -501,26 +491,9 @@ impl ColorProfile {
         dst_layout: Layout,
         options: TransformOptions,
     ) -> Result<Arc<Transform16BitExecutor>, CmsError> {
-        let mut core_src_layout = src_layout;
-        if src_layout == Layout::Cmyka {
-            core_src_layout = Layout::Rgba;
-        }
-        let mut core_dst_layout = dst_layout;
-        if dst_layout == Layout::Cmyka {
-            core_dst_layout = Layout::Rgba;
-        }
-        let handle = self.create_transform_nbit::<u16, 10, 65536, 8192, 1024>(
-            core_src_layout,
-            dst_pr,
-            core_dst_layout,
-            options,
-        )?;
-        if core_src_layout == Layout::Cmyka {
-            return Ok(Arc::new(FromCmykaInterceptor::install(handle, dst_layout)));
-        } else if core_dst_layout == Layout::Cmyka {
-            return Ok(Arc::new(ToCmykaInterceptor::install(handle, dst_layout)));
-        }
-        Ok(handle)
+        self.create_transform_nbit::<u16, 10, 65536, 8192, 1024>(
+            src_layout, dst_pr, dst_layout, options,
+        )
     }
 
     /// Creates transform between source and destination profile
@@ -550,26 +523,9 @@ impl ColorProfile {
         dst_layout: Layout,
         options: TransformOptions,
     ) -> Result<Arc<TransformF32Executor>, CmsError> {
-        let mut core_src_layout = src_layout;
-        if src_layout == Layout::Cmyka {
-            core_src_layout = Layout::Rgba;
-        }
-        let mut core_dst_layout = dst_layout;
-        if dst_layout == Layout::Cmyka {
-            core_dst_layout = Layout::Rgba;
-        }
-        let handle = self.create_transform_nbit::<f32, 1, 65536, 32768, 65536>(
-            core_src_layout,
-            dst_pr,
-            core_dst_layout,
-            options,
-        )?;
-        if core_src_layout == Layout::Cmyka {
-            return Ok(Arc::new(FromCmykaInterceptor::install(handle, dst_layout)));
-        } else if core_dst_layout == Layout::Cmyka {
-            return Ok(Arc::new(ToCmykaInterceptor::install(handle, dst_layout)));
-        }
-        Ok(handle)
+        self.create_transform_nbit::<f32, 1, 65536, 32768, 65536>(
+            src_layout, dst_pr, dst_layout, options,
+        )
     }
 
     /// Creates transform between source and destination profile.
@@ -603,26 +559,9 @@ impl ColorProfile {
         dst_layout: Layout,
         options: TransformOptions,
     ) -> Result<Arc<TransformF64Executor>, CmsError> {
-        let mut core_src_layout = src_layout;
-        if src_layout == Layout::Cmyka {
-            core_src_layout = Layout::Rgba;
-        }
-        let mut core_dst_layout = dst_layout;
-        if dst_layout == Layout::Cmyka {
-            core_dst_layout = Layout::Rgba;
-        }
-        let handle = self.create_transform_nbit::<f64, 1, 65536, 65536, 65536>(
-            core_src_layout,
-            dst_pr,
-            core_dst_layout,
-            options,
-        )?;
-        if core_src_layout == Layout::Cmyka {
-            return Ok(Arc::new(FromCmykaInterceptor::install(handle, dst_layout)));
-        } else if core_dst_layout == Layout::Cmyka {
-            return Ok(Arc::new(ToCmykaInterceptor::install(handle, dst_layout)));
-        }
-        Ok(handle)
+        self.create_transform_nbit::<f64, 1, 65536, 65536, 65536>(
+            src_layout, dst_pr, dst_layout, options,
+        )
     }
 
     /// Creates transform between source and destination profile
@@ -798,6 +737,40 @@ impl ColorProfile {
         (): LutBarycentricReduction<T, u8>,
         (): LutBarycentricReduction<T, u16>,
     {
+        // The executors know only plain 4-ink data, so alpha is handled around them.
+        if src_layout == Layout::Cmyka || dst_layout == Layout::Cmyka {
+            if src_layout == Layout::Cmyka {
+                self.color_space.check_layout(src_layout)?;
+            }
+            if dst_layout == Layout::Cmyka {
+                dst_pr.color_space.check_layout(dst_layout)?;
+            }
+            let without_alpha = |layout: Layout| match layout {
+                Layout::Cmyka => Layout::Rgba,
+                _ => layout,
+            };
+            let executor = self
+                .create_transform_nbit::<T, BIT_DEPTH, LINEAR_CAP, GAMMA_CAP, BINS>(
+                    without_alpha(src_layout),
+                    dst_pr,
+                    without_alpha(dst_layout),
+                    options,
+                )?;
+            let opaque: T = if T::FINITE {
+                ((1u32 << BIT_DEPTH) - 1).as_()
+            } else {
+                1f32.as_()
+            };
+            return Ok(Arc::new(CmykaInterceptor {
+                executor,
+                src_layout,
+                dst_layout,
+                src_alpha: alpha_channel_index(src_layout, self.color_space),
+                dst_alpha: alpha_channel_index(dst_layout, dst_pr.color_space),
+                opaque,
+            }));
+        }
+
         if self.color_space == DataColorSpace::Rgb
             && dst_pr.pcs == DataColorSpace::Xyz
             && dst_pr.color_space == DataColorSpace::Rgb
@@ -1255,6 +1228,8 @@ impl ColorProfile {
 mod tests {
     use crate::*;
     use rand::RngExt;
+    #[cfg(feature = "lut")]
+    use std::sync::Arc;
 
     #[test]
     fn test_transform_rgb8() {
@@ -2192,6 +2167,256 @@ mod tests {
                 .transform(&src, &mut got)
                 .unwrap();
             assert_eq!(want, got, "{intent:?}");
+        }
+    }
+
+    /// Checks one pair of layouts with `Layout::Cmyka` on at least one side: colours must be
+    /// the ones of the same transform without alpha, and alpha must be copied, or opaque when
+    /// the source doesn't have it.
+    #[cfg(feature = "lut")]
+    fn check_cmyka<T: Copy + Default + PartialEq + std::fmt::Debug>(
+        create: impl Fn(Layout, Layout) -> Result<Arc<dyn TransformExecutor<T> + Send + Sync>, CmsError>,
+        (src_layout, src_colors): (Layout, usize),
+        (dst_layout, dst_colors): (Layout, usize),
+        sample: impl Fn(usize) -> T,
+        opaque: T,
+    ) {
+        let plain_layout = |colors: usize| {
+            if colors == 4 {
+                Layout::Rgba
+            } else {
+                Layout::Rgb
+            }
+        };
+        // Odd count, so that SIMD paths have a tail to handle.
+        const PIXELS: usize = 259;
+        let (src_cn, dst_cn) = (src_layout.channels(), dst_layout.channels());
+        let src: Vec<T> = (0..PIXELS * src_cn).map(sample).collect();
+        let src_plain: Vec<T> = src
+            .chunks_exact(src_cn)
+            .flat_map(|px| px[..src_colors].to_vec())
+            .collect();
+
+        let mut want = vec![T::default(); PIXELS * dst_colors];
+        create(plain_layout(src_colors), plain_layout(dst_colors))
+            .unwrap()
+            .transform(&src_plain, &mut want)
+            .unwrap();
+        assert!(
+            want.chunks_exact(dst_colors)
+                .any(|px| px != &want[..dst_colors])
+        );
+
+        let mut got = vec![T::default(); PIXELS * dst_cn];
+        create(src_layout, dst_layout)
+            .unwrap()
+            .transform(&src, &mut got)
+            .unwrap();
+        for (i, (got, want)) in got
+            .chunks_exact(dst_cn)
+            .zip(want.chunks_exact(dst_colors))
+            .enumerate()
+        {
+            let case = format!("{src_layout:?} -> {dst_layout:?}, pixel {i}");
+            assert_eq!(&got[..dst_colors], want, "{case}: colours");
+            if dst_cn > dst_colors {
+                let alpha = if src_cn > src_colors {
+                    src[i * src_cn + src_colors]
+                } else {
+                    opaque
+                };
+                assert_eq!(got[dst_colors], alpha, "{case}: alpha");
+            }
+        }
+    }
+
+    /// Runs `check_cmyka` for all bit-depths.
+    #[cfg(feature = "lut")]
+    fn check_cmyka_all_depths(
+        src_pr: &ColorProfile,
+        src: (Layout, usize),
+        dst_pr: &ColorProfile,
+        dst: (Layout, usize),
+    ) {
+        let o = TransformOptions::default();
+        let noise = |i: usize| (i as u32).wrapping_mul(2654435761) >> 16;
+        check_cmyka::<u8>(
+            |s, d| src_pr.create_transform_8bit(s, dst_pr, d, o),
+            src,
+            dst,
+            |i| (noise(i) >> 8) as u8,
+            255,
+        );
+        check_cmyka::<u16>(
+            |s, d| src_pr.create_transform_10bit(s, dst_pr, d, o),
+            src,
+            dst,
+            |i| (noise(i) >> 6) as u16,
+            1023,
+        );
+        check_cmyka::<u16>(
+            |s, d| src_pr.create_transform_12bit(s, dst_pr, d, o),
+            src,
+            dst,
+            |i| (noise(i) >> 4) as u16,
+            4095,
+        );
+        check_cmyka::<u16>(
+            |s, d| src_pr.create_transform_16bit(s, dst_pr, d, o),
+            src,
+            dst,
+            |i| noise(i) as u16,
+            65535,
+        );
+        check_cmyka::<f32>(
+            |s, d| src_pr.create_transform_f32(s, dst_pr, d, o),
+            src,
+            dst,
+            |i| noise(i) as f32 / 65535.,
+            1.,
+        );
+        check_cmyka::<f64>(
+            |s, d| src_pr.create_transform_f64(s, dst_pr, d, o),
+            src,
+            dst,
+            |i| noise(i) as f64 / 65535.,
+            1.,
+        );
+    }
+
+    #[cfg(feature = "lut")]
+    #[test]
+    fn cmyka_to_and_from_rgb_matches_cmyk_and_keeps_alpha() {
+        let (cmyk, srgb) = (swop(), ColorProfile::new_srgb());
+        for rgb in [Layout::Rgb, Layout::Rgba] {
+            check_cmyka_all_depths(&cmyk, (Layout::Cmyka, 4), &srgb, (rgb, 3));
+            check_cmyka_all_depths(&srgb, (rgb, 3), &cmyk, (Layout::Cmyka, 4));
+        }
+    }
+
+    /// `Layout::Rgba` of a CMYK profile has no alpha: K must not be taken for it.
+    #[cfg(feature = "any_to_any")]
+    #[test]
+    fn cmyka_to_and_from_cmyk_matches_cmyk_and_keeps_alpha() {
+        let cmyk = swop();
+        for (src, dst) in [
+            (Layout::Cmyka, Layout::Cmyka),
+            (Layout::Cmyka, Layout::Rgba),
+            (Layout::Rgba, Layout::Cmyka),
+        ] {
+            check_cmyka_all_depths(&cmyk, (src, 4), &cmyk, (dst, 4));
+        }
+    }
+
+    #[cfg(feature = "lut")]
+    #[test]
+    fn cmyka_rejects_wrong_profiles_and_lengths() {
+        let (cmyk, srgb) = (swop(), ColorProfile::new_srgb());
+        let o = TransformOptions::default();
+        // Cmyka of an RGB profile makes no sense on any side.
+        for (src, src_layout, dst, dst_layout) in [
+            (&srgb, Layout::Cmyka, &srgb, Layout::Rgba),
+            (&srgb, Layout::Rgba, &srgb, Layout::Cmyka),
+            (&srgb, Layout::Cmyka, &cmyk, Layout::Cmyka),
+            (&cmyk, Layout::Cmyka, &srgb, Layout::Cmyka),
+        ] {
+            let made = src.create_transform_8bit(src_layout, dst, dst_layout, o);
+            assert!(matches!(made, Err(CmsError::InvalidLayout)));
+        }
+
+        let transform = cmyk
+            .create_transform_8bit(Layout::Cmyka, &srgb, Layout::Rgb, o)
+            .unwrap();
+        assert!(matches!(
+            transform.transform(&[0; 9], &mut [0; 6]),
+            Err(CmsError::LaneMultipleOfChannels)
+        ));
+        assert!(matches!(
+            transform.transform(&[0; 10], &mut [0; 5]),
+            Err(CmsError::LaneMultipleOfChannels)
+        ));
+        assert!(matches!(
+            transform.transform(&[0; 10], &mut [0; 9]),
+            Err(CmsError::LaneSizeMismatch)
+        ));
+    }
+
+    /// The CMYK table is indexed by the source: an RGB one must be interpolated tetrahedrally
+    /// by default, and a Lab one always trilinearly.
+    #[cfg(feature = "lut")]
+    #[test]
+    fn interpolation_to_cmyk_follows_the_source_color_space() {
+        let cmyk = swop();
+        let options = TransformOptions {
+            rendering_intent: RenderingIntent::RelativeColorimetric,
+            ..TransformOptions::default()
+        };
+        const GRID: usize = 33;
+        // For each cell its eight nodes, and then a point inside of it.
+        let inside = [0.75f32, 0.5, 0.25];
+        let cells: Vec<[usize; 3]> = (4..28)
+            .flat_map(|i| [[i, i, i], [i, 31 - i, 16], [16, i, 31 - i]])
+            .collect();
+        let src: Vec<f32> = cells
+            .iter()
+            .flat_map(|cell| {
+                (0..8usize)
+                    .map(|c| std::array::from_fn(|i| (c >> i & 1) as f32))
+                    .chain([inside])
+                    .flat_map(move |t: [f32; 3]| {
+                        (0..3).map(move |i| (cell[i] as f32 + t[i]) / (GRID - 1) as f32)
+                    })
+            })
+            .collect();
+
+        for (source, tetrahedral) in [
+            (ColorProfile::new_srgb(), true),
+            (ColorProfile::new_lab(), false),
+        ] {
+            let mut dst = vec![0f32; src.len() / 3 * 4];
+            source
+                .create_transform_f32(Layout::Rgb, &cmyk, Layout::Rgba, options)
+                .unwrap()
+                .transform(&src, &mut dst)
+                .unwrap();
+
+            // Weights are quantized, so check which of the methods the result follows.
+            let (mut trilinear_error, mut tetrahedral_error) = (0f32, 0f32);
+            for cell in dst.as_chunks::<4>().0.as_chunks::<9>().0 {
+                let [x, y, z] = inside;
+                for ink in 0..4 {
+                    let node = |c: usize| cell[c][ink];
+                    let trilinear: f32 = (0..8usize)
+                        .map(|c| {
+                            let weight: f32 = (0..3)
+                                .map(|i| {
+                                    if c >> i & 1 == 1 {
+                                        inside[i]
+                                    } else {
+                                        1. - inside[i]
+                                    }
+                                })
+                                .product();
+                            weight * node(c)
+                        })
+                        .sum();
+                    // The tetrahedron for x >= y >= z
+                    let tetra =
+                        (1. - x) * node(0) + (x - y) * node(1) + (y - z) * node(3) + z * node(7);
+                    trilinear_error += (cell[8][ink] - trilinear).abs();
+                    tetrahedral_error += (cell[8][ink] - tetra).abs();
+                }
+            }
+            let (expected, other) = if tetrahedral {
+                (tetrahedral_error, trilinear_error)
+            } else {
+                (trilinear_error, tetrahedral_error)
+            };
+            assert!(
+                expected < other,
+                "{:?}: error to the expected method {expected}, to the other one {other}",
+                source.color_space
+            );
         }
     }
 

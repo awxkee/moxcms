@@ -27,9 +27,10 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "lut")]
+use crate::backend::{Backend, BackendStage};
+use crate::conversions::lut_transforms::mul_matrices;
 use crate::conversions::lut3x4::create_lut3_samples;
 use crate::err::try_vec;
-use crate::mlaf::mlaf;
 use crate::{
     CmsError, ColorProfile, GammaLutInterpolate, InPlaceStage, Matrix3f, PointeeSizeExpressible,
     Rgb, TransformOptions,
@@ -47,42 +48,23 @@ pub(crate) struct XyzToRgbStage<T: Clone> {
     pub(crate) gamma_lut: usize,
 }
 
-impl<T: Clone + AsPrimitive<f32>> InPlaceStage for XyzToRgbStage<T> {
-    fn transform(&self, dst: &mut [f32]) -> Result<(), CmsError> {
+impl<T: Clone + AsPrimitive<f32>> BackendStage for XyzToRgbStage<T> {
+    #[inline(always)]
+    fn transform_in(&self, backend: impl Backend, dst: &mut [f32]) -> Result<(), CmsError> {
         assert!(self.bit_depth > 0);
-        if !self.matrices.is_empty() {
-            let m = self.matrices[0];
-            for dst in dst.as_chunks_mut::<3>().0.iter_mut() {
-                let x = dst[0];
-                let y = dst[1];
-                let z = dst[2];
-                dst[0] = mlaf(mlaf(x * m.v[0][0], y, m.v[0][1]), z, m.v[0][2]);
-                dst[1] = mlaf(mlaf(x * m.v[1][0], y, m.v[1][1]), z, m.v[1][2]);
-                dst[2] = mlaf(mlaf(x * m.v[2][0], y, m.v[2][1]), z, m.v[2][2]);
-            }
-        }
-
-        for m in self.matrices.iter().skip(1) {
-            for dst in dst.as_chunks_mut::<3>().0.iter_mut() {
-                let x = dst[0];
-                let y = dst[1];
-                let z = dst[2];
-                dst[0] = mlaf(mlaf(x * m.v[0][0], y, m.v[0][1]), z, m.v[0][2]);
-                dst[1] = mlaf(mlaf(x * m.v[1][0], y, m.v[1][1]), z, m.v[1][2]);
-                dst[2] = mlaf(mlaf(x * m.v[2][0], y, m.v[2][1]), z, m.v[2][2]);
-            }
-        }
+        mul_matrices(backend, &self.matrices, dst);
 
         let max_colors = (1 << self.bit_depth) - 1;
         let color_scale = 1f32 / max_colors as f32;
         let lut_cap = (self.gamma_lut - 1) as f32;
+        let last = (self.gamma_lut - 1).min(65535) as i32;
         let [r_gamma, g_gamma, b_gamma] = self.channels.map(|c| &self.gamma[c]);
 
         for dst in dst.as_chunks_mut::<3>().0.iter_mut() {
             let rgb = Rgb::new(dst[0], dst[1], dst[2]);
-            let r = mlaf(0.5f32, rgb.r, lut_cap).min(lut_cap).max(0f32) as u16;
-            let g = mlaf(0.5f32, rgb.g, lut_cap).min(lut_cap).max(0f32) as u16;
-            let b = mlaf(0.5f32, rgb.b, lut_cap).min(lut_cap).max(0f32) as u16;
+            let r = (backend.mla(0.5f32, rgb.r, lut_cap) as i32).clamp(0, last);
+            let g = (backend.mla(0.5f32, rgb.g, lut_cap) as i32).clamp(0, last);
+            let b = (backend.mla(0.5f32, rgb.b, lut_cap) as i32).clamp(0, last);
 
             dst[0] = r_gamma[r as usize].as_() * color_scale;
             dst[1] = g_gamma[g as usize].as_() * color_scale;
@@ -104,30 +86,10 @@ pub(crate) struct XyzToRgbStageExtended<T: Clone> {
 }
 
 #[cfg(feature = "extended_range")]
-impl<T: Clone + AsPrimitive<f32>> InPlaceStage for XyzToRgbStageExtended<T> {
-    fn transform(&self, dst: &mut [f32]) -> Result<(), CmsError> {
-        if !self.matrices.is_empty() {
-            let m = self.matrices[0];
-            for dst in dst.as_chunks_mut::<3>().0 {
-                let x = dst[0];
-                let y = dst[1];
-                let z = dst[2];
-                dst[0] = mlaf(mlaf(x * m.v[0][0], y, m.v[0][1]), z, m.v[0][2]);
-                dst[1] = mlaf(mlaf(x * m.v[1][0], y, m.v[1][1]), z, m.v[1][2]);
-                dst[2] = mlaf(mlaf(x * m.v[2][0], y, m.v[2][1]), z, m.v[2][2]);
-            }
-        }
-
-        for m in self.matrices.iter().skip(1) {
-            for dst in dst.as_chunks_mut::<3>().0 {
-                let x = dst[0];
-                let y = dst[1];
-                let z = dst[2];
-                dst[0] = mlaf(mlaf(x * m.v[0][0], y, m.v[0][1]), z, m.v[0][2]);
-                dst[1] = mlaf(mlaf(x * m.v[1][0], y, m.v[1][1]), z, m.v[1][2]);
-                dst[2] = mlaf(mlaf(x * m.v[2][0], y, m.v[2][1]), z, m.v[2][2]);
-            }
-        }
+impl<T: Clone + AsPrimitive<f32>> BackendStage for XyzToRgbStageExtended<T> {
+    #[inline(always)]
+    fn transform_in(&self, backend: impl Backend, dst: &mut [f32]) -> Result<(), CmsError> {
+        mul_matrices(backend, &self.matrices, dst);
 
         for dst in dst.as_chunks_mut::<3>().0 {
             let mut rgb = Rgb::new(dst[0], dst[1], dst[2]);

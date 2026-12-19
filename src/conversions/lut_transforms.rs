@@ -27,15 +27,15 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "lut")]
-use crate::conversions::lut3x3::{create_lut3x3, stage_lut_3x3};
+use crate::backend::{Backend, BackendStage};
+use crate::conversions::lut3x3::{create_lut3x3, create_lut3x3_grid, stage_lut_3x3};
 #[cfg(feature = "any_to_any")]
 use crate::conversions::lut3x3::{katana_input_stage_lut_3x3, katana_output_stage_lut_3x3};
-use crate::conversions::lut3x4::{create_lut3_samples_norm, create_lut3x4};
+use crate::conversions::lut3x4::create_lut3x4;
 use crate::conversions::lut4::*;
 use crate::conversions::mab::{prepare_mab_3x3, prepare_mba_3x3};
 use crate::conversions::transform_lut3_to_4::make_transform_3x4;
 use crate::err::try_vec;
-use crate::mlaf::mlaf;
 use crate::{
     CmsError, ColorProfile, DataColorSpace, InPlaceStage, InterpolationMethod, Layout,
     LutWarehouse, Matrix3f, ProfileClass, RenderingIntent, Stage, TransformExecutor,
@@ -48,32 +48,23 @@ pub(crate) struct MatrixStage {
     pub(crate) matrices: Vec<Matrix3f>,
 }
 
-impl InPlaceStage for MatrixStage {
-    fn transform(&self, dst: &mut [f32]) -> Result<(), CmsError> {
-        if !self.matrices.is_empty() {
-            let m = self.matrices[0];
-            for dst in dst.as_chunks_mut::<3>().0.iter_mut() {
-                let x = dst[0];
-                let y = dst[1];
-                let z = dst[2];
-                dst[0] = mlaf(mlaf(x * m.v[0][0], y, m.v[0][1]), z, m.v[0][2]);
-                dst[1] = mlaf(mlaf(x * m.v[1][0], y, m.v[1][1]), z, m.v[1][2]);
-                dst[2] = mlaf(mlaf(x * m.v[2][0], y, m.v[2][1]), z, m.v[2][2]);
-            }
-        }
-
-        for m in self.matrices.iter().skip(1) {
-            for dst in dst.as_chunks_mut::<3>().0.iter_mut() {
-                let x = dst[0];
-                let y = dst[1];
-                let z = dst[2];
-                dst[0] = mlaf(mlaf(x * m.v[0][0], y, m.v[0][1]), z, m.v[0][2]);
-                dst[1] = mlaf(mlaf(x * m.v[1][0], y, m.v[1][1]), z, m.v[1][2]);
-                dst[2] = mlaf(mlaf(x * m.v[2][0], y, m.v[2][1]), z, m.v[2][2]);
-            }
-        }
-
+impl BackendStage for MatrixStage {
+    #[inline(always)]
+    fn transform_in(&self, backend: impl Backend, dst: &mut [f32]) -> Result<(), CmsError> {
+        mul_matrices(backend, &self.matrices, dst);
         Ok(())
+    }
+}
+
+/// Multiplies every 3 values by every matrix, one after another.
+#[inline(always)]
+pub(crate) fn mul_matrices(backend: impl Backend, matrices: &[Matrix3f], dst: &mut [f32]) {
+    for m in matrices {
+        for dst in dst.as_chunks_mut::<3>().0.iter_mut() {
+            let [x, y, z] = *dst;
+            *dst =
+                m.v.map(|row| backend.mla(backend.mla(x * row[0], y, row[1]), z, row[2]));
+        }
     }
 }
 
@@ -474,7 +465,12 @@ where
     if device_to_pcs.num_input_channels != 4 {
         return Err(CmsError::UnsupportedProfileConnection);
     }
-    let lut_stage = stage_lut_4x3(device_to_pcs, options)?;
+    // The table is held once: either by the grid sampler, or by the stage.
+    let mut sampler = Lut4x3GridSampler::new(device_to_pcs, options, GRID_SIZE)?;
+    let lut_stage = match sampler {
+        Some(_) => None,
+        None => Some(stage_lut_4x3(device_to_pcs, options)?),
+    };
     let last = match dest.pcs {
         DataColorSpace::Xyz if dest.is_matrix_shaper() => PcsToDevice::Rgb(
             inverse_lut_rgb_xyz_stage::<T, BIT_DEPTH, GAMMA_LUT>(dest, options)?,
@@ -509,7 +505,10 @@ where
 
     let plane = GRID_SIZE * GRID_SIZE * GRID_SIZE;
     let recpeq = 1f32 / (GRID_SIZE - 1) as f32;
-    let mut samples = try_vec![0f32; plane * 4];
+    let mut samples = match lut_stage {
+        Some(_) => try_vec![0f32; plane * 4],
+        None => Vec::new(),
+    };
     for (i, sample) in samples.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (c, m, y) = (
             i / (GRID_SIZE * GRID_SIZE),
@@ -523,11 +522,15 @@ where
         PcsToDevice::Rgb(_) => Vec::new(),
     };
     let fill = move |k: usize, out: &mut [f32]| -> Result<(), CmsError> {
-        let k = k as f32 * recpeq;
-        for sample in samples.as_chunks_mut::<4>().0 {
-            sample[3] = k;
+        if let Some(sampler) = &mut sampler {
+            sampler.plane(k, out)?;
+        } else if let Some(lut_stage) = &lut_stage {
+            let k = k as f32 * recpeq;
+            for sample in samples.as_chunks_mut::<4>().0 {
+                sample[3] = k;
+            }
+            lut_stage.transform(&samples, out)?;
         }
-        lut_stage.transform(&samples, out)?;
         source_pcs_to_dest_pcs(
             source,
             dest,
@@ -693,8 +696,7 @@ where
                 )? {
                     LutWarehouse::Lut(lut) => create_lut4::<GRID_SIZE>(lut, options)?,
                     LutWarehouse::Multidimensional(m_curves) => {
-                        let mut samples = create_lut4_norm_samples::<GRID_SIZE>();
-                        prepare_mab_4x3(m_curves, &mut samples, options)?
+                        prepare_mab_4x3::<GRID_SIZE>(m_curves, options)?
                     }
                 };
 
@@ -789,20 +791,15 @@ where
             let device_to_pcs = source
                 .get_device_to_pcs(options.rendering_intent)
                 .ok_or(CmsError::UnsupportedProfileConnection)?;
-            lut = create_lut3_samples_norm::<GRID_SIZE>();
-
-            match device_to_pcs {
-                LutWarehouse::Lut(lut_data_type) => {
-                    lut = create_lut3x3(
-                        lut_data_type,
-                        &lut,
-                        options,
-                        source.color_space,
-                        source.profile_class == ProfileClass::Abstract,
-                    )?;
-                }
-                LutWarehouse::Multidimensional(mab) => prepare_mab_3x3(mab, &mut lut, options)?,
-            }
+            lut = match device_to_pcs {
+                LutWarehouse::Lut(lut_data_type) => create_lut3x3_grid::<GRID_SIZE>(
+                    lut_data_type,
+                    options,
+                    source.color_space,
+                    source.profile_class == ProfileClass::Abstract,
+                )?,
+                LutWarehouse::Multidimensional(mab) => prepare_mab_3x3::<GRID_SIZE>(mab, options)?,
+            };
         } else if source.is_matrix_shaper() {
             lut = create_rgb_lin_lut::<T, BIT_DEPTH, LINEAR_CAP, GRID_SIZE>(source, options)?;
         } else {
@@ -841,16 +838,12 @@ where
             }
         };
 
-        let is_dest_linear_profile = dest.color_space == DataColorSpace::Rgb
-            && dest.is_matrix_shaper()
-            && dest.is_linear_matrix_shaper();
-
         Ok(make_transform_3x4::<T, GRID_SIZE, BIT_DEPTH, BINS>(
             src_layout,
             lut,
             options,
+            source.color_space,
             dest.color_space,
-            is_dest_linear_profile,
         ))
     } else if (source.color_space.is_three_channels()) && (dest.color_space.is_three_channels()) {
         source.color_space.check_layout(src_layout)?;
@@ -966,20 +959,15 @@ where
             let device_to_pcs = source
                 .get_device_to_pcs(options.rendering_intent)
                 .ok_or(CmsError::UnsupportedProfileConnection)?;
-            lut = create_lut3_samples_norm::<GRID_SIZE>();
-
-            match device_to_pcs {
-                LutWarehouse::Lut(lut_data_type) => {
-                    lut = create_lut3x3(
-                        lut_data_type,
-                        &lut,
-                        options,
-                        source.color_space,
-                        source.profile_class == ProfileClass::Abstract,
-                    )?;
-                }
-                LutWarehouse::Multidimensional(mab) => prepare_mab_3x3(mab, &mut lut, options)?,
-            }
+            lut = match device_to_pcs {
+                LutWarehouse::Lut(lut_data_type) => create_lut3x3_grid::<GRID_SIZE>(
+                    lut_data_type,
+                    options,
+                    source.color_space,
+                    source.profile_class == ProfileClass::Abstract,
+                )?,
+                LutWarehouse::Multidimensional(mab) => prepare_mab_3x3::<GRID_SIZE>(mab, options)?,
+            };
         } else if source.is_matrix_shaper() {
             lut = create_rgb_lin_lut::<T, BIT_DEPTH, LINEAR_CAP, GRID_SIZE>(source, options)?;
         } else {

@@ -27,21 +27,15 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::conversions::katana::KatanaIntermediateStage;
-use crate::conversions::xyz_lab::clamped_pcs_lab;
-use crate::{CmsError, Lab, Xyz};
+use crate::conversions::xyz_lab::{StageLabToXyz, StageXyzToLab};
+use crate::{CmsError, InPlaceStage};
 
 #[derive(Default)]
 pub(crate) struct KatanaStageLabToXyz {}
 
 impl KatanaIntermediateStage<f32> for KatanaStageLabToXyz {
     fn stage(&self, input: &mut Vec<f32>) -> Result<Vec<f32>, CmsError> {
-        for dst in input.as_chunks_mut::<3>().0 {
-            let lab = clamped_pcs_lab(dst[0], dst[1], dst[2]);
-            let xyz = lab.to_pcs_xyz();
-            dst[0] = xyz.x;
-            dst[1] = xyz.y;
-            dst[2] = xyz.z;
-        }
+        StageLabToXyz::default().transform(input)?;
         Ok(std::mem::take(input))
     }
 }
@@ -51,13 +45,7 @@ pub(crate) struct KatanaStageXyzToLab {}
 
 impl KatanaIntermediateStage<f32> for KatanaStageXyzToLab {
     fn stage(&self, input: &mut Vec<f32>) -> Result<Vec<f32>, CmsError> {
-        for dst in input.as_chunks_mut::<3>().0 {
-            let xyz = Xyz::new(dst[0], dst[1], dst[2]);
-            let lab = Lab::from_pcs_xyz(xyz);
-            dst[0] = lab.l;
-            dst[1] = lab.a;
-            dst[2] = lab.b;
-        }
+        StageXyzToLab::default().transform(input)?;
         Ok(std::mem::take(input))
     }
 }
@@ -65,8 +53,6 @@ impl KatanaIntermediateStage<f32> for KatanaStageXyzToLab {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::InPlaceStage;
-    use crate::conversions::xyz_lab::StageLabToXyz;
 
     #[test]
     fn katana_lab_to_xyz_matches_lut_stage_clamping() {

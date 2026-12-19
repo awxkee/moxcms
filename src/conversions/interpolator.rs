@@ -37,7 +37,6 @@ use crate::{Vector3f, Vector4f};
 use num_traits::AsPrimitive;
 use std::ops::{Add, Mul, Sub};
 
-#[cfg(feature = "options")]
 pub(crate) struct Tetrahedral<const GRID_SIZE: usize> {}
 
 #[cfg(feature = "options")]
@@ -567,7 +566,6 @@ impl<const GRID_SIZE: usize> Fetcher<Vector4f> for TetrahedralFetchVector4f<'_, 
     }
 }
 
-#[cfg(feature = "options")]
 impl<const GRID_SIZE: usize> Tetrahedral<GRID_SIZE> {
     #[inline]
     fn interpolate<
@@ -676,7 +674,6 @@ macro_rules! define_md_inter {
     };
 }
 
-#[cfg(feature = "options")]
 define_md_inter!(Tetrahedral);
 #[cfg(feature = "options")]
 define_md_inter!(Pyramidal);

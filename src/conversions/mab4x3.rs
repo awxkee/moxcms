@@ -27,7 +27,9 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "lut")]
-use crate::conversions::mab::{BCurves3, MCurves3};
+use crate::conversions::grid_resampler::GridResampler;
+use crate::conversions::lut4::create_lut4_norm_samples;
+use crate::conversions::mab::{BCurves3, CurveTables, MCurves3};
 use crate::err::try_vec;
 use crate::safe_math::SafeMul;
 use crate::{
@@ -170,9 +172,9 @@ impl Stage for ACurves4x3Optimized<'_> {
     }
 }
 
-pub(crate) fn prepare_mab_4x3(
+/// Makes the grid of `SAMPLES` nodes an axis, the last input is the outermost one.
+pub(crate) fn prepare_mab_4x3<const SAMPLES: usize>(
     mab: &LutMultidimensionalType,
-    lut: &mut [f32],
     options: TransformOptions,
 ) -> Result<Vec<f32>, CmsError> {
     const LERP_DEPTH: usize = 65536;
@@ -181,7 +183,7 @@ pub(crate) fn prepare_mab_4x3(
     if mab.num_input_channels != 4 || mab.num_output_channels != 3 {
         return Err(CmsError::UnsupportedProfileConnection);
     }
-    let mut new_lut = try_vec![0f32; (lut.len() / 4) * 3];
+    let mut new_lut = try_vec![0f32; SAMPLES * SAMPLES * SAMPLES * SAMPLES * 3];
     if mab.a_curves.len() == 4 && mab.clut.is_some() {
         let clut = &mab.clut.as_ref().map(|x| x.to_clut_f32()).unwrap();
 
@@ -205,13 +207,23 @@ pub(crate) fn prepare_mab_4x3(
             mab.grid_points[3],
         ];
 
+        // The resampler of the table, if it can make the grid.
+        let resampler = |curve: &dyn Fn(usize, &mut [f32])| {
+            let size = grid_size.map(|g| g as usize);
+            GridResampler::new(&size, SAMPLES, true, options.interpolation_method, curve)
+        };
+
         if all_curves_linear {
-            let l = ACurves4x3Optimized {
-                clut,
-                grid_size,
-                interpolation_method: options.interpolation_method,
-            };
-            l.transform(lut, &mut new_lut)?;
+            if let Some(mut grid) = resampler(&|_, _| {})? {
+                grid.planes(clut, &mut new_lut)?;
+            } else {
+                let l = ACurves4x3Optimized {
+                    clut,
+                    grid_size,
+                    interpolation_method: options.interpolation_method,
+                };
+                l.transform(&create_lut4_norm_samples::<SAMPLES>(), &mut new_lut)?;
+            }
         } else {
             let curves: Result<Vec<_>, _> = mab
                 .a_curves
@@ -222,8 +234,19 @@ pub(crate) fn prepare_mab_4x3(
                 })
                 .collect();
 
-            let [curve0, curve1, curve2, curve3] =
+            let curves: [Box<[f32; 65536]>; 4] =
                 curves?.try_into().map_err(|_| CmsError::InvalidTrcCurve)?;
+            let scale_value = (DEPTH - 1) as f32;
+            let curve = |axis: usize, values: &mut [f32]| {
+                for x in values {
+                    *x = curves[axis][(*x * scale_value).round().min(scale_value) as u16 as usize];
+                }
+            };
+            if let Some(mut grid) = resampler(&curve)? {
+                grid.planes(clut, &mut new_lut)?;
+                return finish_mab_4x3(mab, new_lut);
+            }
+            let [curve0, curve1, curve2, curve3] = curves;
             let l = ACurves4x3 {
                 curve0,
                 curve1,
@@ -234,12 +257,21 @@ pub(crate) fn prepare_mab_4x3(
                 interpolation_method: options.interpolation_method,
                 depth: DEPTH,
             };
-            l.transform(lut, &mut new_lut)?;
+            l.transform(&create_lut4_norm_samples::<SAMPLES>(), &mut new_lut)?;
         }
     } else {
         // Not supported
         return Err(CmsError::UnsupportedProfileConnection);
     }
+    finish_mab_4x3(mab, new_lut)
+}
+
+/// M curves, the matrix and B curves of the grid made by [prepare_mab_4x3].
+fn finish_mab_4x3(
+    mab: &LutMultidimensionalType,
+    mut new_lut: Vec<f32>,
+) -> Result<Vec<f32>, CmsError> {
+    const DEPTH: usize = 8192;
 
     if mab.m_curves.len() == 3 {
         let all_curves_linear = mab.m_curves.iter().all(|curve| curve.is_linear());
@@ -247,24 +279,12 @@ pub(crate) fn prepare_mab_4x3(
             || !mab.matrix.test_equality(Matrix3d::IDENTITY)
             || mab.bias.ne(&Vector3d::default())
         {
-            let curves: Result<Vec<_>, _> = mab
-                .m_curves
-                .iter()
-                .map(|c| {
-                    c.build_linearize_table::<u16, LERP_DEPTH, BP>()
-                        .ok_or(CmsError::InvalidTrcCurve)
-                })
-                .collect();
-
-            let [curve0, curve1, curve2] =
-                curves?.try_into().map_err(|_| CmsError::InvalidTrcCurve)?;
+            let curves = CurveTables::new(&mab.m_curves)?;
 
             let matrix = mab.matrix.to_f32();
             let bias: Vector3f = mab.bias.cast();
             let m_curves = MCurves3 {
-                curve0,
-                curve1,
-                curve2,
+                curves,
                 matrix,
                 bias,
                 inverse: false,
@@ -277,22 +297,8 @@ pub(crate) fn prepare_mab_4x3(
     if mab.b_curves.len() == 3 {
         let all_curves_linear = mab.b_curves.iter().all(|curve| curve.is_linear());
         if !all_curves_linear {
-            let curves: Result<Vec<_>, _> = mab
-                .b_curves
-                .iter()
-                .map(|c| {
-                    c.build_linearize_table::<u16, LERP_DEPTH, BP>()
-                        .ok_or(CmsError::InvalidTrcCurve)
-                })
-                .collect();
-
-            let [curve0, curve1, curve2] =
-                curves?.try_into().map_err(|_| CmsError::InvalidTrcCurve)?;
-            let b_curves = BCurves3::<DEPTH> {
-                curve0,
-                curve1,
-                curve2,
-            };
+            let curves = CurveTables::new(&mab.b_curves)?;
+            let b_curves = BCurves3::<DEPTH> { curves };
             b_curves.transform(&mut new_lut)?;
         }
     } else {
@@ -457,3 +463,97 @@ impl LutMultidimensionalType {
     }
 }
 */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ToneReprCurve;
+
+    /// The resampled grid must be the grid that the A curves stage makes node by node,
+    /// also when the table has a different size along every axis.
+    #[test]
+    fn grid_matches_a_curves_stage() {
+        use crate::conversions::grid_resampler::all_methods;
+        use crate::profile::LutStore;
+        const SAMPLES: usize = 7;
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as u16
+        };
+        let grid = [3u8, 2, 4, 5];
+        let nodes: usize = grid.iter().map(|&g| g as usize).product();
+        let table: Vec<u16> = (0..nodes * 3).map(|_| rnd()).collect();
+        let clut = LutStore::Store16(table.clone()).to_clut_f32();
+        let mut grid_points = [0u8; 16];
+        grid_points[..4].copy_from_slice(&grid);
+        let cases = all_methods()
+            .into_iter()
+            .flat_map(|m| [(m, true), (m, false)]);
+        for (interpolation_method, linear) in cases {
+            let mut a_curves = Vec::new();
+            for _ in 0..4 {
+                // Not monotonic unless linear.
+                let curve = if linear {
+                    vec![]
+                } else {
+                    (0..5).map(|_| rnd()).collect()
+                };
+                a_curves.push(ToneReprCurve::Lut(curve));
+            }
+            let mab = LutMultidimensionalType {
+                num_input_channels: 4,
+                num_output_channels: 3,
+                grid_points,
+                clut: Some(LutStore::Store16(table.clone())),
+                a_curves,
+                m_curves: vec![],
+                b_curves: (0..3).map(|_| ToneReprCurve::Lut(vec![])).collect(),
+                matrix: Matrix3d::IDENTITY,
+                bias: Vector3d::default(),
+            };
+            let options = TransformOptions {
+                interpolation_method,
+                ..Default::default()
+            };
+            let samples = create_lut4_norm_samples::<SAMPLES>();
+            let mut expected = vec![0f32; samples.len() / 4 * 3];
+            if linear {
+                let stage = ACurves4x3Optimized {
+                    clut: &clut,
+                    grid_size: grid,
+                    interpolation_method,
+                };
+                stage.transform(&samples, &mut expected).unwrap();
+            } else {
+                let mut curves = mab
+                    .a_curves
+                    .iter()
+                    .map(|curve| curve.build_linearize_table::<u16, 65536, 13>().unwrap());
+                let [curve0, curve1, curve2, curve3] =
+                    std::array::from_fn(|_| curves.next().unwrap());
+                let stage = ACurves4x3 {
+                    curve0,
+                    curve1,
+                    curve2,
+                    curve3,
+                    clut: &clut,
+                    grid_size: grid,
+                    interpolation_method,
+                    depth: 8192,
+                };
+                stage.transform(&samples, &mut expected).unwrap();
+            }
+            let grid = prepare_mab_4x3::<SAMPLES>(&mab, options).unwrap();
+            assert_eq!(grid.len(), expected.len());
+            for (i, (a, b)) in grid.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "{interpolation_method:?}, linear {linear}, node value {i}: {a} != {b}"
+                );
+            }
+        }
+    }
+}
