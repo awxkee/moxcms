@@ -29,7 +29,7 @@
 use crate::conversions::katana::KatanaFinalStage;
 use crate::conversions::katana::md3x3::MultidimensionalDirection;
 use crate::conversions::katana::md4x3::{execute_matrix_stage3, execute_simple_curves3};
-use crate::conversions::md_lut::{MultidimensionalLut, tetra_3i_to_any_vec};
+use crate::conversions::md_lut::{MultidimensionalLut, trilinear_3i_to_any_vec};
 use crate::safe_math::SafeMul;
 use crate::trc::lut_interp_linear_float;
 use crate::{
@@ -100,7 +100,7 @@ where
                 .iter()
                 .zip(dst.chunks_exact_mut(self.dst_layout.channels()))
             {
-                tetra_3i_to_any_vec(
+                trilinear_3i_to_any_vec(
                     &md_lut,
                     clut,
                     src[0],

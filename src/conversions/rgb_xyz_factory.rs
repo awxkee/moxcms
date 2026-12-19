@@ -481,8 +481,8 @@ impl RgbXyzFactoryOpt<u8> for u8 {
             {
                 if std::arch::is_x86_feature_detected!("avx2") {
                     use crate::conversions::rgb_xyz_q2_13_u8::make_rgb_xyz_q2_13_u8_avx2;
-                    return make_rgb_xyz_q2_13_u8_avx2::<LINEAR_CAP, FIXED_POINT_SCALE>(
-                        src_layout, dst_layout, profile, GAMMA_LUT, 8,
+                    return make_rgb_xyz_q2_13_u8_avx2::<LINEAR_CAP>(
+                        src_layout, dst_layout, profile, GAMMA_LUT,
                     );
                 }
             }
@@ -493,12 +493,12 @@ impl RgbXyzFactoryOpt<u8> for u8 {
             {
                 if std::arch::is_x86_feature_detected!("sse4.1") {
                     use crate::conversions::rgb_xyz_q2_13_u8::make_rgb_xyz_q2_13_u8_sse_41;
-                    return make_rgb_xyz_q2_13_u8_sse_41::<LINEAR_CAP, FIXED_POINT_SCALE>(
-                        src_layout, dst_layout, profile, GAMMA_LUT, 8,
+                    return make_rgb_xyz_q2_13_u8_sse_41::<LINEAR_CAP>(
+                        src_layout, dst_layout, profile, GAMMA_LUT,
                     );
                 }
             }
-            // The NEON table executor is faster than the SVE2 kernel on 128-bit SVE,
+            // The table executor is faster than the SVE2 kernel on 128-bit SVE,
             // so SVE2 is used only when the NEON fixed point paths are disabled.
             #[cfg(all(
                 target_arch = "aarch64",
@@ -515,10 +515,8 @@ impl RgbXyzFactoryOpt<u8> for u8 {
             }
             #[cfg(all(target_arch = "aarch64", feature = "neon_shaper_fixed_point_paths"))]
             {
-                use crate::conversions::rgb_xyz_q2_13_u8::make_rgb_xyz_q2_13_u8_neon;
-                make_rgb_xyz_q2_13_u8_neon::<LINEAR_CAP, FIXED_POINT_SCALE>(
-                    src_layout, dst_layout, profile, GAMMA_LUT, 8,
-                )
+                use crate::conversions::rgb_xyz_q2_13_u8::make_rgb_xyz_q2_13_u8;
+                make_rgb_xyz_q2_13_u8::<LINEAR_CAP>(src_layout, dst_layout, profile, GAMMA_LUT)
             }
             #[cfg(not(all(target_arch = "aarch64", feature = "neon_shaper_fixed_point_paths")))]
             {
@@ -599,10 +597,8 @@ impl RgbXyzFactoryOpt<u8> for u8 {
                 feature = "neon_shaper_fixed_point_paths"
             ))]
             {
-                use crate::conversions::rgb_xyz_q2_13_u8::make_rgb_xyz_q2_13_u8_in_place_neon;
-                return make_rgb_xyz_q2_13_u8_in_place_neon::<LINEAR_CAP, FIXED_POINT_SCALE>(
-                    layout, profile, GAMMA_LUT, 8,
-                );
+                use crate::conversions::rgb_xyz_q2_13_u8::make_rgb_xyz_q2_13_u8_in_place;
+                return make_rgb_xyz_q2_13_u8_in_place::<LINEAR_CAP>(layout, profile, GAMMA_LUT);
             }
             #[cfg(all(
                 target_arch = "x86_64",
@@ -612,8 +608,8 @@ impl RgbXyzFactoryOpt<u8> for u8 {
             {
                 if std::arch::is_x86_feature_detected!("avx2") {
                     use crate::conversions::rgb_xyz_q2_13_u8::make_rgb_xyz_q2_13_u8_in_place_avx2;
-                    return make_rgb_xyz_q2_13_u8_in_place_avx2::<LINEAR_CAP, FIXED_POINT_SCALE>(
-                        layout, profile, GAMMA_LUT, 8,
+                    return make_rgb_xyz_q2_13_u8_in_place_avx2::<LINEAR_CAP>(
+                        layout, profile, GAMMA_LUT,
                     );
                 }
             }
@@ -626,8 +622,8 @@ impl RgbXyzFactoryOpt<u8> for u8 {
             {
                 if std::arch::is_x86_feature_detected!("sse4.1") {
                     use crate::conversions::rgb_xyz_q2_13_u8::make_rgb_xyz_q2_13_u8_in_place_sse_41;
-                    return make_rgb_xyz_q2_13_u8_in_place_sse_41::<LINEAR_CAP, FIXED_POINT_SCALE>(
-                        layout, profile, GAMMA_LUT, 8,
+                    return make_rgb_xyz_q2_13_u8_in_place_sse_41::<LINEAR_CAP>(
+                        layout, profile, GAMMA_LUT,
                     );
                 }
             }

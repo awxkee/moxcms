@@ -27,22 +27,9 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::conversions::katana::KatanaPostFinalizationStage;
-use crate::{CmsError, DataColorSpace, Layout, PointeeSizeExpressible};
+use crate::{CmsError, PointeeSizeExpressible};
 use num_traits::AsPrimitive;
 use std::marker::PhantomData;
-
-/// Returns the index of the alpha channel for the layout and colour space, if it has one.
-///
-/// A 4-channel layout carries alpha only for 3-channel colour spaces. For CMYK and
-/// other 4-ink colour spaces `Layout::Rgba` is plain ink data, and its fourth channel
-/// (e.g. K) must never be read or written as alpha.
-pub(crate) fn alpha_channel_index(layout: Layout, color_space: DataColorSpace) -> Option<usize> {
-    match layout {
-        Layout::Rgba if color_space.is_three_channels() => Some(3),
-        Layout::GrayAlpha if color_space == DataColorSpace::Gray => Some(1),
-        _ => None,
-    }
-}
 
 /// Writes an opaque alpha when the source has no alpha channel.
 pub(crate) struct InjectAlphaStage<I> {

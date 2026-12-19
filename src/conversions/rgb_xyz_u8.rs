@@ -33,13 +33,11 @@ use crate::{CmsError, Layout};
 /// any store, so they overlap.
 pub(crate) const GROUP: usize = 8;
 
-/// Matrix shaper specialized for 8-bit storage.
-///
 /// The linearization table is merged with the adaptation matrix: each entry holds
 /// the linear value already multiplied by its matrix column. Summing one entry
 /// per channel yields the matrix product.
 pub(crate) struct MatrixShaperU8<V> {
-    pub(crate) linear: [Box<[[V; 4]; 256]>; 3],
+    pub(crate) linear: [Box<[V; 256]>; 3],
     pub(crate) gamma: Box<[u8; 65536]>,
     pub(crate) gamma_lut: usize,
 }
@@ -48,11 +46,7 @@ impl<V> MatrixShaperU8<V> {
     /// First stage of a pixel: linearization and the matrix, done by `kernel`.
     /// Returns positions in the gamma table.
     #[inline(always)]
-    fn positions<const SRC_LAYOUT: u8>(
-        &self,
-        px: u32,
-        kernel: &impl Fn(&[V; 4], &[V; 4], &[V; 4]) -> u64,
-    ) -> u64 {
+    fn positions<const SRC_LAYOUT: u8>(&self, px: u32, kernel: &impl Fn(&V, &V, &V) -> u64) -> u64 {
         let src_cn = Layout::from(SRC_LAYOUT);
         let [tr, tg, tb] = &self.linear;
         kernel(
@@ -88,7 +82,7 @@ impl<V> MatrixShaperU8<V> {
     fn convert<const SRC_LAYOUT: u8, const DST_LAYOUT: u8>(
         &self,
         px: u32,
-        kernel: &impl Fn(&[V; 4], &[V; 4], &[V; 4]) -> u64,
+        kernel: &impl Fn(&V, &V, &V) -> u64,
     ) -> u32 {
         self.finish::<SRC_LAYOUT, DST_LAYOUT>(px, self.positions::<SRC_LAYOUT>(px, kernel))
     }
@@ -100,7 +94,7 @@ impl<V> MatrixShaperU8<V> {
         &self,
         px: [u32; GROUP],
         dst: &mut [u8],
-        kernel: &impl Fn(&[V; 4], &[V; 4], &[V; 4]) -> u64,
+        kernel: &impl Fn(&V, &V, &V) -> u64,
         gamma_rgb: &impl Fn(&[u8; 65536], &[u64; GROUP], &mut [u8; GROUP * 3]),
         gamma_rgba: &Option<impl Fn(&[u8; 65536], &[u64; GROUP], &[u32; GROUP], bool, &mut [u8])>,
     ) {
@@ -138,7 +132,7 @@ impl<V> MatrixShaperU8<V> {
         &self,
         src: &[u8],
         dst: &mut [u8],
-        kernel: impl Fn(&[V; 4], &[V; 4], &[V; 4]) -> u64,
+        kernel: impl Fn(&V, &V, &V) -> u64,
         gamma_rgb: impl Fn(&[u8; 65536], &[u64; GROUP], &mut [u8; GROUP * 3]),
         gamma_rgba: Option<impl Fn(&[u8; 65536], &[u64; GROUP], &[u32; GROUP], bool, &mut [u8])>,
     ) -> Result<(), CmsError> {
@@ -192,7 +186,7 @@ impl<V> MatrixShaperU8<V> {
     pub(crate) fn transform_in_place<const LAYOUT: u8>(
         &self,
         in_out: &mut [u8],
-        kernel: impl Fn(&[V; 4], &[V; 4], &[V; 4]) -> u64,
+        kernel: impl Fn(&V, &V, &V) -> u64,
         gamma_rgb: impl Fn(&[u8; 65536], &[u64; GROUP], &mut [u8; GROUP * 3]),
         gamma_rgba: Option<impl Fn(&[u8; 65536], &[u64; GROUP], &[u32; GROUP], bool, &mut [u8])>,
     ) -> Result<(), CmsError> {

@@ -29,6 +29,7 @@
 #![cfg(feature = "neon_luts")]
 use crate::conversions::LutBarycentricReduction;
 use crate::conversions::interpolator::BarycentricWeight;
+use crate::conversions::interpolator::node_i16;
 use crate::conversions::interpolator::{
     PackedWeight, PackedWeightF32, PackedWeightQ0_15, assert_k_inner_lut, collect_k_inner,
     pack_weights, pack_weights_f32,
@@ -236,13 +237,8 @@ impl Lut4x3Factory for NeonLut4x3Factory {
             && std::arch::is_aarch64_feature_detected!("rdm")
         {
             let q = ((1i32 << BIT_DEPTH) - 1) as f32;
-            let lut = collect_k_inner::<_, GRID_SIZE>(lut, |x| {
-                NeonAlignedI16x4([
-                    (x[0] * q).round() as i16,
-                    (x[1] * q).round() as i16,
-                    (x[2] * q).round() as i16,
-                    0,
-                ])
+            let lut = collect_k_inner::<_, GRID_SIZE>(lut.scaled_and_rounded(q), |x| {
+                NeonAlignedI16x4(node_i16(x))
             })?;
             assert_k_inner_lut::<GRID_SIZE>(lut.len());
             return Ok(match options.barycentric_weight_scale {

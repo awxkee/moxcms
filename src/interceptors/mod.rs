@@ -28,4 +28,4 @@
  */
 mod cmyka;
 
-pub(crate) use cmyka::{FromCmykaInterceptor, ToCmykaInterceptor};
+pub(crate) use cmyka::CmykaInterceptor;

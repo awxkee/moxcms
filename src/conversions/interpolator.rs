@@ -37,7 +37,6 @@ use crate::{Vector3f, Vector4f};
 use num_traits::AsPrimitive;
 use std::ops::{Add, Mul, Sub};
 
-#[cfg(feature = "options")]
 pub(crate) struct Tetrahedral<const GRID_SIZE: usize> {}
 
 #[cfg(feature = "options")]
@@ -233,6 +232,14 @@ pub(crate) fn collect_k_inner<E: Copy + Default, const GRID_SIZE: usize>(
         node[GRID_SIZE] = node[GRID_SIZE - 1];
     }
     Ok(out)
+}
+
+/// A node of 3 values that are rounded already, see
+/// [crate::backend::scale_and_round], as 4 lanes of `i16`.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn node_i16(node: &[f32; 3]) -> [i16; 4] {
+    [node[0] as i16, node[1] as i16, node[2] as i16, 0]
 }
 
 /// Checks that LUT is as long as [collect_k_inner] makes it, the hot loops rely on it.
@@ -567,7 +574,6 @@ impl<const GRID_SIZE: usize> Fetcher<Vector4f> for TetrahedralFetchVector4f<'_, 
     }
 }
 
-#[cfg(feature = "options")]
 impl<const GRID_SIZE: usize> Tetrahedral<GRID_SIZE> {
     #[inline]
     fn interpolate<
@@ -676,7 +682,6 @@ macro_rules! define_md_inter {
     };
 }
 
-#[cfg(feature = "options")]
 define_md_inter!(Tetrahedral);
 #[cfg(feature = "options")]
 define_md_inter!(Pyramidal);

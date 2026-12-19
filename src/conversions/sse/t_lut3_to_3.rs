@@ -27,7 +27,9 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "sse_luts")]
+use crate::backend::scale_and_round;
 use crate::conversions::LutBarycentricReduction;
+use crate::conversions::interpolator::node_i16;
 use crate::conversions::interpolator::{
     BarycentricWeight, PackedWeightF32, PackedWeightQ0_15, lut_edge_padding, pack_weights,
     pack_weights_f32,
@@ -242,18 +244,13 @@ impl Lut3x3Factory for SseLut3x3Factory {
     {
         if T::FINITE && options.prefer_fixed_point && BIT_DEPTH < 16 {
             let q = ((1i32 << BIT_DEPTH) - 1) as f32;
+            let mut lut = lut;
+            scale_and_round(&mut lut, q);
             let lut = lut
                 .as_chunks::<3>()
                 .0
                 .iter()
-                .map(|x| {
-                    SseAlignedI16x4([
-                        (x[0] * q).round() as i16,
-                        (x[1] * q).round() as i16,
-                        (x[2] * q).round() as i16,
-                        0,
-                    ])
-                })
+                .map(|x| SseAlignedI16x4(node_i16(x)))
                 .chain((0..lut_edge_padding::<GRID_SIZE>()).map(|_| SseAlignedI16x4([0; 4])))
                 .collect::<Vec<_>>();
             return match options.barycentric_weight_scale {

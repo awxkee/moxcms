@@ -27,7 +27,10 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "lut")]
-use crate::mlaf::mlaf;
+use crate::backend::{Backend, BackendStage};
+use crate::conversions::grid_resampler::GridResampler;
+use crate::conversions::lut3x4::create_lut3_samples_norm;
+use crate::err::try_vec;
 use crate::safe_math::SafeMul;
 use crate::{
     CmsError, Cube, DataColorSpace, InPlaceStage, InterpolationMethod, LutMultidimensionalType,
@@ -214,10 +217,48 @@ impl InPlaceStage for ACurves3Inverse<'_> {
     }
 }
 
+/// Tables of the curves of 3 channels. Channels of the same curve share its
+/// table: that is the usual case, and a table is costly to build.
+pub(crate) struct CurveTables {
+    tables: Vec<Box<[f32; 65536]>>,
+    channels: [usize; 3],
+}
+
+impl CurveTables {
+    pub(crate) fn new(curves: &[crate::ToneReprCurve]) -> Result<Self, CmsError> {
+        if curves.len() != 3 {
+            return Err(CmsError::InvalidTrcCurve);
+        }
+        let mut tables = Vec::with_capacity(3);
+        let mut channels = [0usize; 3];
+        for (c, curve) in curves.iter().enumerate() {
+            channels[c] = match curves[..c].iter().position(|other| other == curve) {
+                Some(same) => channels[same],
+                None => {
+                    let table = curve.build_linearize_table::<u16, 65536, 13>();
+                    tables.push(table.ok_or(CmsError::InvalidTrcCurve)?);
+                    tables.len() - 1
+                }
+            };
+        }
+        Ok(Self { tables, channels })
+    }
+
+    #[inline(always)]
+    fn channels(&self) -> [&[f32; 65536]; 3] {
+        self.channels.map(|c| &*self.tables[c])
+    }
+
+    /// The entry of a table of `scale + 1` entries the nearest to `x`.
+    #[inline(always)]
+    fn index(x: f32, scale: f32) -> usize {
+        // What is below zero is the first entry, not a number is the last one.
+        (x * scale + 0.5).min(scale) as u16 as usize
+    }
+}
+
 pub(crate) struct MCurves3 {
-    pub(crate) curve0: Box<[f32; 65536]>,
-    pub(crate) curve1: Box<[f32; 65536]>,
-    pub(crate) curve2: Box<[f32; 65536]>,
+    pub(crate) curves: CurveTables,
     pub(crate) matrix: Matrix3f,
     pub(crate) bias: Vector3f,
     pub(crate) inverse: bool,
@@ -225,7 +266,8 @@ pub(crate) struct MCurves3 {
 }
 
 impl MCurves3 {
-    fn execute_matrix_stage(&self, dst: &mut [f32]) {
+    #[inline(always)]
+    fn execute_matrix_stage(&self, backend: impl Backend, dst: &mut [f32]) {
         let m = self.matrix;
         let b = self.bias;
 
@@ -234,36 +276,44 @@ impl MCurves3 {
                 let x = dst[0];
                 let y = dst[1];
                 let z = dst[2];
-                dst[0] = mlaf(mlaf(mlaf(b.v[0], x, m.v[0][0]), y, m.v[0][1]), z, m.v[0][2]);
-                dst[1] = mlaf(mlaf(mlaf(b.v[1], x, m.v[1][0]), y, m.v[1][1]), z, m.v[1][2]);
-                dst[2] = mlaf(mlaf(mlaf(b.v[2], x, m.v[2][0]), y, m.v[2][1]), z, m.v[2][2]);
+                dst[0] = backend.mla(
+                    backend.mla(backend.mla(b.v[0], x, m.v[0][0]), y, m.v[0][1]),
+                    z,
+                    m.v[0][2],
+                );
+                dst[1] = backend.mla(
+                    backend.mla(backend.mla(b.v[1], x, m.v[1][0]), y, m.v[1][1]),
+                    z,
+                    m.v[1][2],
+                );
+                dst[2] = backend.mla(
+                    backend.mla(backend.mla(b.v[2], x, m.v[2][0]), y, m.v[2][1]),
+                    z,
+                    m.v[2][2],
+                );
             }
         }
     }
 }
 
-impl InPlaceStage for MCurves3 {
-    fn transform(&self, dst: &mut [f32]) -> Result<(), CmsError> {
+impl BackendStage for MCurves3 {
+    #[inline(always)]
+    fn transform_in(&self, backend: impl Backend, dst: &mut [f32]) -> Result<(), CmsError> {
         let scale_value = (self.depth - 1) as f32;
 
         if self.inverse {
-            self.execute_matrix_stage(dst);
+            self.execute_matrix_stage(backend, dst);
         }
 
+        let [curve0, curve1, curve2] = self.curves.channels();
         for dst in dst.as_chunks_mut::<3>().0.iter_mut() {
-            let a0 = (dst[0] * scale_value).round().min(scale_value) as u16;
-            let a1 = (dst[1] * scale_value).round().min(scale_value) as u16;
-            let a2 = (dst[2] * scale_value).round().min(scale_value) as u16;
-            let b0 = self.curve0[a0 as usize];
-            let b1 = self.curve1[a1 as usize];
-            let b2 = self.curve2[a2 as usize];
-            dst[0] = b0;
-            dst[1] = b1;
-            dst[2] = b2;
+            dst[0] = curve0[CurveTables::index(dst[0], scale_value)];
+            dst[1] = curve1[CurveTables::index(dst[1], scale_value)];
+            dst[2] = curve2[CurveTables::index(dst[2], scale_value)];
         }
 
         if !self.inverse {
-            self.execute_matrix_stage(dst);
+            self.execute_matrix_stage(backend, dst);
         }
 
         Ok(())
@@ -271,36 +321,39 @@ impl InPlaceStage for MCurves3 {
 }
 
 pub(crate) struct BCurves3<const DEPTH: usize> {
-    pub(crate) curve0: Box<[f32; 65536]>,
-    pub(crate) curve1: Box<[f32; 65536]>,
-    pub(crate) curve2: Box<[f32; 65536]>,
+    pub(crate) curves: CurveTables,
 }
 
 impl<const DEPTH: usize> InPlaceStage for BCurves3<DEPTH> {
     fn transform(&self, dst: &mut [f32]) -> Result<(), CmsError> {
         let scale_value = (DEPTH - 1) as f32;
 
+        let [curve0, curve1, curve2] = self.curves.channels();
         for dst in dst.as_chunks_mut::<3>().0.iter_mut() {
-            let a0 = (dst[0] * scale_value).round().min(scale_value) as u16;
-            let a1 = (dst[1] * scale_value).round().min(scale_value) as u16;
-            let a2 = (dst[2] * scale_value).round().min(scale_value) as u16;
-            let b0 = self.curve0[a0 as usize];
-            let b1 = self.curve1[a1 as usize];
-            let b2 = self.curve2[a2 as usize];
-            dst[0] = b0;
-            dst[1] = b1;
-            dst[2] = b2;
+            dst[0] = curve0[CurveTables::index(dst[0], scale_value)];
+            dst[1] = curve1[CurveTables::index(dst[1], scale_value)];
+            dst[2] = curve2[CurveTables::index(dst[2], scale_value)];
         }
 
         Ok(())
     }
 }
 
-pub(crate) fn prepare_mab_3x3(
+/// Makes the grid of `SAMPLES` nodes an axis, the first input is the outermost one.
+pub(crate) fn prepare_mab_3x3<const SAMPLES: usize>(
     mab: &LutMultidimensionalType,
-    lut: &mut [f32],
     options: TransformOptions,
-) -> Result<(), CmsError> {
+) -> Result<Vec<f32>, CmsError> {
+    let mut lut = prepare_mab_3x3_table::<SAMPLES>(mab, options)?;
+    finish_mab_3x3(mab, &mut lut)?;
+    Ok(lut)
+}
+
+/// A curves and the table of [prepare_mab_3x3].
+fn prepare_mab_3x3_table<const SAMPLES: usize>(
+    mab: &LutMultidimensionalType,
+    options: TransformOptions,
+) -> Result<Vec<f32>, CmsError> {
     const LERP_DEPTH: usize = 65536;
     const BP: usize = 13;
     const DEPTH: usize = 8192;
@@ -324,13 +377,30 @@ pub(crate) fn prepare_mab_3x3(
         let all_curves_linear = mab.a_curves.iter().all(|curve| curve.is_linear());
         let grid_size = [mab.grid_points[0], mab.grid_points[1], mab.grid_points[2]];
 
+        // The grid of the table, if the resampler can make it.
+        let resample = |curve: &dyn Fn(usize, &mut [f32])| -> Result<Option<Vec<f32>>, CmsError> {
+            let size = grid_size.map(|g| g as usize);
+            let method = options.interpolation_method;
+            let Some(mut grid) = GridResampler::new(&size, SAMPLES, false, method, curve)? else {
+                return Ok(None);
+            };
+            let mut lut = try_vec![0f32; SAMPLES * SAMPLES * SAMPLES * 3];
+            grid.whole(clut, &mut lut)?;
+            Ok(Some(lut))
+        };
+
         if all_curves_linear {
+            if let Some(lut) = resample(&|_, _| {})? {
+                return Ok(lut);
+            }
+            let mut lut = create_lut3_samples_norm::<SAMPLES>();
             let l = ACurves3Optimized {
                 clut,
                 grid_size,
                 interpolation_method: options.interpolation_method,
             };
-            l.transform(lut)?;
+            l.transform(&mut lut)?;
+            Ok(lut)
         } else {
             let curves: Result<Vec<_>, _> = mab
                 .a_curves
@@ -341,8 +411,19 @@ pub(crate) fn prepare_mab_3x3(
                 })
                 .collect();
 
-            let [curve0, curve1, curve2] =
+            let curves: [Box<[f32; 65536]>; 3] =
                 curves?.try_into().map_err(|_| CmsError::InvalidTrcCurve)?;
+            let scale_value = (DEPTH - 1) as f32;
+            let curve = |axis: usize, values: &mut [f32]| {
+                for x in values {
+                    *x = curves[axis][(*x * scale_value).round().min(scale_value) as u16 as usize];
+                }
+            };
+            if let Some(lut) = resample(&curve)? {
+                return Ok(lut);
+            }
+            let mut lut = create_lut3_samples_norm::<SAMPLES>();
+            let [curve0, curve1, curve2] = curves;
             let l = ACurves3 {
                 curve0,
                 curve1,
@@ -352,9 +433,17 @@ pub(crate) fn prepare_mab_3x3(
                 interpolation_method: options.interpolation_method,
                 depth: DEPTH,
             };
-            l.transform(lut)?;
+            l.transform(&mut lut)?;
+            Ok(lut)
         }
+    } else {
+        Ok(create_lut3_samples_norm::<SAMPLES>())
     }
+}
+
+/// M curves, the matrix and B curves of [prepare_mab_3x3].
+fn finish_mab_3x3(mab: &LutMultidimensionalType, lut: &mut [f32]) -> Result<(), CmsError> {
+    const DEPTH: usize = 8192;
 
     if mab.m_curves.len() == 3 {
         let all_curves_linear = mab.m_curves.iter().all(|curve| curve.is_linear());
@@ -362,23 +451,11 @@ pub(crate) fn prepare_mab_3x3(
             || !mab.matrix.test_equality(Matrix3d::IDENTITY)
             || mab.bias.ne(&Vector3d::default())
         {
-            let curves: Result<Vec<_>, _> = mab
-                .m_curves
-                .iter()
-                .map(|c| {
-                    c.build_linearize_table::<u16, LERP_DEPTH, BP>()
-                        .ok_or(CmsError::InvalidTrcCurve)
-                })
-                .collect();
-
-            let [curve0, curve1, curve2] =
-                curves?.try_into().map_err(|_| CmsError::InvalidTrcCurve)?;
+            let curves = CurveTables::new(&mab.m_curves)?;
             let matrix = mab.matrix.to_f32();
             let bias: Vector3f = mab.bias.cast();
             let m_curves = MCurves3 {
-                curve0,
-                curve1,
-                curve2,
+                curves,
                 matrix,
                 bias,
                 inverse: false,
@@ -389,28 +466,12 @@ pub(crate) fn prepare_mab_3x3(
     }
 
     if mab.b_curves.len() == 3 {
-        const LERP_DEPTH: usize = 65536;
-        const BP: usize = 13;
         const DEPTH: usize = 8192;
         let all_curves_linear = mab.b_curves.iter().all(|curve| curve.is_linear());
         if !all_curves_linear {
-            let curves: Result<Vec<_>, _> = mab
-                .b_curves
-                .iter()
-                .map(|c| {
-                    c.build_linearize_table::<u16, LERP_DEPTH, BP>()
-                        .ok_or(CmsError::InvalidTrcCurve)
-                })
-                .collect();
+            let curves = CurveTables::new(&mab.b_curves)?;
 
-            let [curve0, curve1, curve2] =
-                curves?.try_into().map_err(|_| CmsError::InvalidTrcCurve)?;
-
-            let b_curves = BCurves3::<DEPTH> {
-                curve0,
-                curve1,
-                curve2,
-            };
+            let b_curves = BCurves3::<DEPTH> { curves };
             b_curves.transform(lut)?;
         }
     } else {
@@ -436,22 +497,8 @@ pub(crate) fn prepare_mba_3x3(
     if mab.b_curves.len() == 3 {
         let all_curves_linear = mab.b_curves.iter().all(|curve| curve.is_linear());
         if !all_curves_linear {
-            let curves: Result<Vec<_>, _> = mab
-                .b_curves
-                .iter()
-                .map(|c| {
-                    c.build_linearize_table::<u16, LERP_DEPTH, BP>()
-                        .ok_or(CmsError::InvalidTrcCurve)
-                })
-                .collect();
-
-            let [curve0, curve1, curve2] =
-                curves?.try_into().map_err(|_| CmsError::InvalidTrcCurve)?;
-            let b_curves = BCurves3::<DEPTH> {
-                curve0,
-                curve1,
-                curve2,
-            };
+            let curves = CurveTables::new(&mab.b_curves)?;
+            let b_curves = BCurves3::<DEPTH> { curves };
             b_curves.transform(lut)?;
         }
     } else {
@@ -464,24 +511,12 @@ pub(crate) fn prepare_mba_3x3(
             || !mab.matrix.test_equality(Matrix3d::IDENTITY)
             || mab.bias.ne(&Vector3d::default())
         {
-            let curves: Result<Vec<_>, _> = mab
-                .m_curves
-                .iter()
-                .map(|c| {
-                    c.build_linearize_table::<u16, LERP_DEPTH, BP>()
-                        .ok_or(CmsError::InvalidTrcCurve)
-                })
-                .collect();
-
-            let [curve0, curve1, curve2] =
-                curves?.try_into().map_err(|_| CmsError::InvalidTrcCurve)?;
+            let curves = CurveTables::new(&mab.m_curves)?;
 
             let matrix = mab.matrix.to_f32();
             let bias: Vector3f = mab.bias.cast();
             let m_curves = MCurves3 {
-                curve0,
-                curve1,
-                curve2,
+                curves,
                 matrix,
                 bias,
                 inverse: true,
@@ -622,5 +657,114 @@ mod tests {
             (185..=215).contains(&output[2]),
             "blue should be near 200, got {output:?}"
         );
+    }
+
+    /// The resampled grid must be the grid that the A curves stage makes node by node,
+    /// also when the table has a different size along every axis.
+    #[test]
+    fn grid_matches_a_curves_stage() {
+        use crate::conversions::grid_resampler::all_methods;
+        use crate::profile::LutStore;
+        const SAMPLES: usize = 7;
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as u16
+        };
+        let grid = [3u8, 2, 4];
+        let nodes: usize = grid.iter().map(|&g| g as usize).product();
+        let table: Vec<u16> = (0..nodes * 3).map(|_| rnd()).collect();
+        let clut = LutStore::Store16(table.clone()).to_clut_f32();
+        let mut grid_points = [0u8; 16];
+        grid_points[..3].copy_from_slice(&grid);
+        let cases = all_methods()
+            .into_iter()
+            .flat_map(|m| [(m, true), (m, false)]);
+        for (interpolation_method, linear) in cases {
+            let mut a_curves = Vec::new();
+            for _ in 0..3 {
+                // Not monotonic unless linear.
+                let curve = if linear {
+                    vec![]
+                } else {
+                    (0..5).map(|_| rnd()).collect()
+                };
+                a_curves.push(ToneReprCurve::Lut(curve));
+            }
+            let mab = LutMultidimensionalType {
+                num_input_channels: 3,
+                num_output_channels: 3,
+                grid_points,
+                clut: Some(LutStore::Store16(table.clone())),
+                a_curves,
+                m_curves: vec![],
+                b_curves: (0..3).map(|_| ToneReprCurve::Lut(vec![])).collect(),
+                matrix: Matrix3d::IDENTITY,
+                bias: Vector3d::default(),
+            };
+            let options = TransformOptions {
+                interpolation_method,
+                ..Default::default()
+            };
+            let mut expected = create_lut3_samples_norm::<SAMPLES>();
+            if linear {
+                let stage = ACurves3Optimized {
+                    clut: &clut,
+                    grid_size: grid,
+                    interpolation_method,
+                };
+                stage.transform(&mut expected).unwrap();
+            } else {
+                let mut curves = mab
+                    .a_curves
+                    .iter()
+                    .map(|curve| curve.build_linearize_table::<u16, 65536, 13>().unwrap());
+                let [curve0, curve1, curve2] = std::array::from_fn(|_| curves.next().unwrap());
+                let stage = ACurves3 {
+                    curve0,
+                    curve1,
+                    curve2,
+                    clut: &clut,
+                    grid_size: grid,
+                    interpolation_method,
+                    depth: 8192,
+                };
+                stage.transform(&mut expected).unwrap();
+            }
+            let grid = prepare_mab_3x3::<SAMPLES>(&mab, options).unwrap();
+            assert_eq!(grid.len(), expected.len());
+            for (i, (a, b)) in grid.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "{interpolation_method:?}, linear {linear}, node value {i}: {a} != {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn curve_tables_share_equal_curves() {
+        let gamma = ToneReprCurve::Parametric(vec![2.2]);
+        let other = ToneReprCurve::Parametric(vec![1.8]);
+        let shared = CurveTables::new(&[gamma.clone(), other.clone(), gamma.clone()]).unwrap();
+        assert_eq!(shared.tables.len(), 2);
+        assert_eq!(shared.channels, [0, 1, 0]);
+        let table =
+            |curve: &ToneReprCurve| curve.build_linearize_table::<u16, 65536, 13>().unwrap();
+        let [c0, c1, c2] = shared.channels();
+        assert_eq!(c0[..8192], table(&gamma)[..8192]);
+        assert_eq!(c1[..8192], table(&other)[..8192]);
+        assert_eq!(c2[..8192], c0[..8192]);
+        assert!(CurveTables::new(&[gamma, other]).is_err());
+
+        // The nearest entry; out of range and not a number stay in the table,
+        // as they did with `round`.
+        assert_eq!(CurveTables::index(0.5, 8191.), 4096);
+        assert_eq!(CurveTables::index(1., 8191.), 8191);
+        assert_eq!(CurveTables::index(7., 8191.), 8191);
+        assert_eq!(CurveTables::index(-1., 8191.), 0);
+        assert_eq!(CurveTables::index(f32::NAN, 8191.), 8191);
     }
 }

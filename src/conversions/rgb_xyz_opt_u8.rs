@@ -35,9 +35,9 @@ use crate::{CmsError, Layout, TransformExecutor};
 use std::sync::Arc;
 
 /// Floating point matrix shaper for 8-bit storage.
-pub(crate) type MatrixShaperU8Float = MatrixShaperU8<f32>;
+pub(crate) type MatrixShaperU8Float = MatrixShaperU8<[f32; 4]>;
 
-impl MatrixShaperU8<f32> {
+impl MatrixShaperU8<[f32; 4]> {
     pub(crate) fn new<const LINEAR_CAP: usize>(
         profile: TransformMatrixShaperOptimized<u8, LINEAR_CAP>,
         gamma_lut: usize,

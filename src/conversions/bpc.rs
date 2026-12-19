@@ -27,8 +27,11 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "lut")]
-use crate::mlaf::fmla;
-use crate::{Chromaticity, ColorProfile, DataColorSpace, ProfileVersion, RenderingIntent, Xyz};
+use crate::backend::{Backend, BackendStage};
+use crate::{
+    Chromaticity, CmsError, ColorProfile, DataColorSpace, InPlaceStage, ProfileVersion,
+    RenderingIntent, Xyz,
+};
 
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
 pub(crate) enum TransformDirection {
@@ -157,9 +160,18 @@ pub(crate) fn compensate_bpc_in_lut(lut_xyz: &mut [f32], src_bp: Xyz, dst_bp: Xy
     by *= S;
     bz *= S;
 
-    for dst in lut_xyz.as_chunks_mut::<3>().0.iter_mut() {
-        dst[0] = fmla(dst[0], ax, bx); // ax * in + bx
-        dst[1] = fmla(dst[1], ay, by);
-        dst[2] = fmla(dst[2], az, bz);
+    struct Scale([f32; 3], [f32; 3]);
+    impl BackendStage for Scale {
+        #[inline(always)]
+        fn transform_in(&self, backend: impl Backend, dst: &mut [f32]) -> Result<(), CmsError> {
+            let Scale(a, b) = *self;
+            for dst in dst.as_chunks_mut::<3>().0.iter_mut() {
+                // a * in + b
+                *dst = [0, 1, 2].map(|i| backend.mla(b[i], dst[i], a[i]));
+            }
+            Ok(())
+        }
     }
+    // It does not fail.
+    let _ = Scale([ax, ay, az], [bx, by, bz]).transform(lut_xyz);
 }

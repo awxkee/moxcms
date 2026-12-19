@@ -51,6 +51,7 @@ mod avx512;
 mod bpc;
 mod gray2rgb;
 mod gray2rgb_extended;
+mod grid_resampler;
 mod interpolator;
 #[cfg(feature = "any_to_any")]
 mod katana;

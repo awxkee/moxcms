@@ -28,7 +28,7 @@
  */
 use crate::conversions::katana::md_nx3::interpolate_out_function;
 use crate::conversions::katana::{KatanaFinalStage, KatanaInitialStage};
-use crate::conversions::md_lut::{MultidimensionalLut, tetra_3i_to_any_vec};
+use crate::conversions::md_lut::{MultidimensionalLut, trilinear_3i_to_any_vec};
 use crate::profile::LutDataType;
 use crate::safe_math::{SafeMul, SafePowi};
 use crate::trc::lut_interp_linear_float;
@@ -163,13 +163,8 @@ where
         src: &[f32],
         dst: &mut [T],
     ) -> Result<(), CmsError> {
-        let grid_sizes: [u8; 16] = from_fn(|i| {
-            if i < self.output_inks {
-                self.grid_size
-            } else {
-                0
-            }
-        });
+        // The table has 3 inputs, whatever the number of the inks is.
+        let grid_sizes: [u8; 16] = from_fn(|i| if i < 3 { self.grid_size } else { 0 });
 
         let md_lut = MultidimensionalLut::new(grid_sizes, 3, self.output_inks);
 
@@ -202,7 +197,7 @@ where
             let y = lut_interp_linear_float(in_y, &self.linearization[1]);
             let z = lut_interp_linear_float(in_z, &self.linearization[2]);
 
-            tetra_3i_to_any_vec(&md_lut, &self.clut, x, y, z, &mut working, self.output_inks);
+            trilinear_3i_to_any_vec(&md_lut, &self.clut, x, y, z, &mut working, self.output_inks);
 
             for (ink, curve) in working.iter_mut().zip(self.output.iter()) {
                 *ink = lut_interp_linear_float(*ink, curve);

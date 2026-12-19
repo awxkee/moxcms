@@ -27,7 +27,7 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "lut")]
-use crate::conversions::mab::{BCurves3, MCurves3};
+use crate::conversions::mab::{BCurves3, CurveTables, MCurves3};
 use crate::err::try_vec;
 use crate::safe_math::SafeMul;
 use crate::{
@@ -196,22 +196,8 @@ pub(crate) fn prepare_mba_3x4(
         let all_curves_linear = mab.b_curves.iter().all(|curve| curve.is_linear());
 
         if !all_curves_linear {
-            let curves: Result<Vec<_>, _> = mab
-                .b_curves
-                .iter()
-                .map(|c| {
-                    c.build_linearize_table::<u16, LERP_DEPTH, BP>()
-                        .ok_or(CmsError::InvalidTrcCurve)
-                })
-                .collect();
-
-            let [curve0, curve1, curve2] =
-                curves?.try_into().map_err(|_| CmsError::InvalidTrcCurve)?;
-            let b_curves = BCurves3::<DEPTH> {
-                curve0,
-                curve1,
-                curve2,
-            };
+            let curves = CurveTables::new(&mab.b_curves)?;
+            let b_curves = BCurves3::<DEPTH> { curves };
             b_curves.transform(lut)?;
         }
     } else {
@@ -224,24 +210,12 @@ pub(crate) fn prepare_mba_3x4(
             || !mab.matrix.test_equality(Matrix3d::IDENTITY)
             || mab.bias.ne(&Vector3d::default())
         {
-            let curves: Result<Vec<_>, _> = mab
-                .m_curves
-                .iter()
-                .map(|c| {
-                    c.build_linearize_table::<u16, LERP_DEPTH, BP>()
-                        .ok_or(CmsError::InvalidTrcCurve)
-                })
-                .collect();
-
-            let [curve0, curve1, curve2] =
-                curves?.try_into().map_err(|_| CmsError::InvalidTrcCurve)?;
+            let curves = CurveTables::new(&mab.m_curves)?;
 
             let matrix = mab.matrix.to_f32();
             let bias = mab.bias.cast();
             let m_curves = MCurves3 {
-                curve0,
-                curve1,
-                curve2,
+                curves,
                 matrix,
                 bias,
                 inverse: true,

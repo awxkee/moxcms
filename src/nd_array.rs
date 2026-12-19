@@ -26,6 +26,7 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+use crate::backend::{Backend, Generic};
 use crate::math::{FusedMultiplyAdd, FusedMultiplyNegAdd};
 use crate::mlaf::{mlaf, neg_mlaf};
 use crate::safe_math::{SafeAdd, SafeMul};
@@ -104,10 +105,12 @@ impl Hypercube<'_> {
             .safe_add(grid_size - 1)?
             .safe_mul(channels)?;
 
-        if last_index >= array.len() {
+        // The last node is in the table with all its values.
+        let expected = last_index.safe_add(channels)?;
+        if expected > array.len() {
             return Err(CmsError::MalformedClut(MalformedSize {
                 size: array.len(),
-                expected: last_index,
+                expected,
             }));
         }
 
@@ -144,9 +147,11 @@ impl Hypercube<'_> {
                 grid_size,
             });
         }
-        let z_stride = grid_size[2] as u32;
-        let y_stride = z_stride * grid_size[1] as u32;
-        let x_stride = y_stride * grid_size[0] as u32;
+        // The last input is the innermost axis: a step of an axis is the number
+        // of nodes of all the axes after it.
+        let z_stride = grid_size[3] as u32;
+        let y_stride = z_stride * grid_size[2] as u32;
+        let x_stride = y_stride * grid_size[1] as u32;
         let last_index = (grid_size[0] as usize - 1)
             .safe_mul(x_stride as usize)?
             .safe_add((grid_size[1] as usize - 1).safe_mul(y_stride as usize)?)?
@@ -154,10 +159,12 @@ impl Hypercube<'_> {
             .safe_add(grid_size[3] as usize - 1)?
             .safe_mul(channels)?;
 
-        if last_index >= array.len() {
+        // The last node is in the table with all its values.
+        let expected = last_index.safe_add(channels)?;
+        if expected > array.len() {
             return Err(CmsError::MalformedClut(MalformedSize {
                 size: array.len(),
-                expected: last_index,
+                expected,
             }));
         }
 
@@ -243,15 +250,15 @@ impl Hypercube<'_> {
         let scale_z = (self.grid_size[2] as i32 - 1) as f32;
         let scale_w = (self.grid_size[3] as i32 - 1) as f32;
 
-        let x = (lin_x * scale_x).floor().min(scale_x) as i32;
-        let y = (lin_y * scale_y).floor().min(scale_y) as i32;
-        let z = (lin_z * scale_z).floor().min(scale_z) as i32;
-        let w = (lin_w * scale_w).floor().min(scale_w) as i32;
+        let x = Generic.floor(lin_x * scale_x).min(scale_x) as i32;
+        let y = Generic.floor(lin_y * scale_y).min(scale_y) as i32;
+        let z = Generic.floor(lin_z * scale_z).min(scale_z) as i32;
+        let w = Generic.floor(lin_w * scale_w).min(scale_w) as i32;
 
-        let x_n = (lin_x * scale_x).ceil().min(scale_x) as i32;
-        let y_n = (lin_y * scale_y).ceil().min(scale_y) as i32;
-        let z_n = (lin_z * scale_z).ceil().min(scale_z) as i32;
-        let w_n = (lin_w * scale_w).ceil().min(scale_w) as i32;
+        let x_n = Generic.ceil(lin_x * scale_x).min(scale_x) as i32;
+        let y_n = Generic.ceil(lin_y * scale_y).min(scale_y) as i32;
+        let z_n = Generic.ceil(lin_z * scale_z).min(scale_z) as i32;
+        let w_n = Generic.ceil(lin_w * scale_w).min(scale_w) as i32;
 
         let x_d = T::from(lin_x * scale_x - x as f32);
         let y_d = T::from(lin_y * scale_y - y as f32);
@@ -337,15 +344,15 @@ impl Hypercube<'_> {
         let scale_z = (self.grid_size[2] as i32 - 1) as f32;
         let scale_w = (self.grid_size[3] as i32 - 1) as f32;
 
-        let x = (lin_x * scale_x).floor().min(scale_x) as i32;
-        let y = (lin_y * scale_y).floor().min(scale_y) as i32;
-        let z = (lin_z * scale_z).floor().min(scale_z) as i32;
-        let w = (lin_w * scale_w).floor().min(scale_w) as i32;
+        let x = Generic.floor(lin_x * scale_x).min(scale_x) as i32;
+        let y = Generic.floor(lin_y * scale_y).min(scale_y) as i32;
+        let z = Generic.floor(lin_z * scale_z).min(scale_z) as i32;
+        let w = Generic.floor(lin_w * scale_w).min(scale_w) as i32;
 
-        let x_n = (lin_x * scale_x).ceil().min(scale_x) as i32;
-        let y_n = (lin_y * scale_y).ceil().min(scale_y) as i32;
-        let z_n = (lin_z * scale_z).ceil().min(scale_z) as i32;
-        let w_n = (lin_w * scale_w).ceil().min(scale_w) as i32;
+        let x_n = Generic.ceil(lin_x * scale_x).min(scale_x) as i32;
+        let y_n = Generic.ceil(lin_y * scale_y).min(scale_y) as i32;
+        let z_n = Generic.ceil(lin_z * scale_z).min(scale_z) as i32;
+        let w_n = Generic.ceil(lin_w * scale_w).min(scale_w) as i32;
 
         let dr = lin_x * scale_x - x as f32;
         let dg = lin_y * scale_y - y as f32;
@@ -517,15 +524,15 @@ impl Hypercube<'_> {
         let scale_z = (self.grid_size[2] as i32 - 1) as f32;
         let scale_w = (self.grid_size[3] as i32 - 1) as f32;
 
-        let x = (lin_x * scale_x).floor().min(scale_x) as i32;
-        let y = (lin_y * scale_y).floor().min(scale_y) as i32;
-        let z = (lin_z * scale_z).floor().min(scale_z) as i32;
-        let w = (lin_w * scale_w).floor().min(scale_w) as i32;
+        let x = Generic.floor(lin_x * scale_x).min(scale_x) as i32;
+        let y = Generic.floor(lin_y * scale_y).min(scale_y) as i32;
+        let z = Generic.floor(lin_z * scale_z).min(scale_z) as i32;
+        let w = Generic.floor(lin_w * scale_w).min(scale_w) as i32;
 
-        let x_n = (lin_x * scale_x).ceil().min(scale_x) as i32;
-        let y_n = (lin_y * scale_y).ceil().min(scale_y) as i32;
-        let z_n = (lin_z * scale_z).ceil().min(scale_z) as i32;
-        let w_n = (lin_w * scale_w).ceil().min(scale_w) as i32;
+        let x_n = Generic.ceil(lin_x * scale_x).min(scale_x) as i32;
+        let y_n = Generic.ceil(lin_y * scale_y).min(scale_y) as i32;
+        let z_n = Generic.ceil(lin_z * scale_z).min(scale_z) as i32;
+        let w_n = Generic.ceil(lin_w * scale_w).min(scale_w) as i32;
 
         let dr = lin_x * scale_x - x as f32;
         let dg = lin_y * scale_y - y as f32;
@@ -679,15 +686,15 @@ impl Hypercube<'_> {
         let scale_z = (self.grid_size[2] as i32 - 1) as f32;
         let scale_w = (self.grid_size[3] as i32 - 1) as f32;
 
-        let x = (lin_x * scale_x).floor().min(scale_x) as i32;
-        let y = (lin_y * scale_y).floor().min(scale_y) as i32;
-        let z = (lin_z * scale_z).floor().min(scale_z) as i32;
-        let w = (lin_w * scale_w).floor().min(scale_w) as i32;
+        let x = Generic.floor(lin_x * scale_x).min(scale_x) as i32;
+        let y = Generic.floor(lin_y * scale_y).min(scale_y) as i32;
+        let z = Generic.floor(lin_z * scale_z).min(scale_z) as i32;
+        let w = Generic.floor(lin_w * scale_w).min(scale_w) as i32;
 
-        let x_n = (lin_x * scale_x).ceil().min(scale_x) as i32;
-        let y_n = (lin_y * scale_y).ceil().min(scale_y) as i32;
-        let z_n = (lin_z * scale_z).ceil().min(scale_z) as i32;
-        let w_n = (lin_w * scale_w).ceil().min(scale_w) as i32;
+        let x_n = Generic.ceil(lin_x * scale_x).min(scale_x) as i32;
+        let y_n = Generic.ceil(lin_y * scale_y).min(scale_y) as i32;
+        let z_n = Generic.ceil(lin_z * scale_z).min(scale_z) as i32;
+        let w_n = Generic.ceil(lin_w * scale_w).min(scale_w) as i32;
 
         let rx = lin_x * scale_x - x as f32;
         let ry = lin_y * scale_y - y as f32;
@@ -882,10 +889,12 @@ impl Cube<'_> {
             .safe_add(grid_size - 1)?
             .safe_mul(channels)?;
 
-        if last_index >= array.len() {
+        // The last node is in the table with all its values.
+        let expected = last_index.safe_add(channels)?;
+        if expected > array.len() {
             return Err(CmsError::MalformedClut(MalformedSize {
                 size: array.len(),
-                expected: last_index,
+                expected,
             }));
         }
 
@@ -918,10 +927,12 @@ impl Cube<'_> {
             .safe_add(grid_size[2] as usize - 1)?
             .safe_mul(channels)?;
 
-        if last_index >= array.len() {
+        // The last node is in the table with all its values.
+        let expected = last_index.safe_add(channels)?;
+        if expected > array.len() {
             return Err(CmsError::MalformedClut(MalformedSize {
                 size: array.len(),
-                expected: last_index,
+                expected,
             }));
         }
 
@@ -957,13 +968,13 @@ impl Cube<'_> {
         let scale_y = (self.grid_size[1] as i32 - 1) as f32;
         let scale_z = (self.grid_size[2] as i32 - 1) as f32;
 
-        let x = (lin_x * scale_x).floor().min(scale_x) as i32;
-        let y = (lin_y * scale_y).floor().min(scale_y) as i32;
-        let z = (lin_z * scale_z).floor().min(scale_z) as i32;
+        let x = Generic.floor(lin_x * scale_x).min(scale_x) as i32;
+        let y = Generic.floor(lin_y * scale_y).min(scale_y) as i32;
+        let z = Generic.floor(lin_z * scale_z).min(scale_z) as i32;
 
-        let x_n = (lin_x * scale_x).ceil().min(scale_x) as i32;
-        let y_n = (lin_y * scale_y).ceil().min(scale_y) as i32;
-        let z_n = (lin_z * scale_z).ceil().min(scale_z) as i32;
+        let x_n = Generic.ceil(lin_x * scale_x).min(scale_x) as i32;
+        let y_n = Generic.ceil(lin_y * scale_y).min(scale_y) as i32;
+        let z_n = Generic.ceil(lin_z * scale_z).min(scale_z) as i32;
 
         let x_d = T::from(lin_x * scale_x - x as f32);
         let y_d = T::from(lin_y * scale_y - y as f32);
@@ -1013,13 +1024,13 @@ impl Cube<'_> {
         let scale_y = (self.grid_size[1] as i32 - 1) as f32;
         let scale_z = (self.grid_size[2] as i32 - 1) as f32;
 
-        let x = (lin_x * scale_x).floor().min(scale_x) as i32;
-        let y = (lin_y * scale_y).floor().min(scale_y) as i32;
-        let z = (lin_z * scale_z).floor().min(scale_z) as i32;
+        let x = Generic.floor(lin_x * scale_x).min(scale_x) as i32;
+        let y = Generic.floor(lin_y * scale_y).min(scale_y) as i32;
+        let z = Generic.floor(lin_z * scale_z).min(scale_z) as i32;
 
-        let x_n = (lin_x * scale_x).ceil().min(scale_x) as i32;
-        let y_n = (lin_y * scale_y).ceil().min(scale_y) as i32;
-        let z_n = (lin_z * scale_z).ceil().min(scale_z) as i32;
+        let x_n = Generic.ceil(lin_x * scale_x).min(scale_x) as i32;
+        let y_n = Generic.ceil(lin_y * scale_y).min(scale_y) as i32;
+        let z_n = Generic.ceil(lin_z * scale_z).min(scale_z) as i32;
 
         let dr = lin_x * scale_x - x as f32;
         let dg = lin_y * scale_y - y as f32;
@@ -1099,13 +1110,13 @@ impl Cube<'_> {
         let scale_y = (self.grid_size[1] as i32 - 1) as f32;
         let scale_z = (self.grid_size[2] as i32 - 1) as f32;
 
-        let x = (lin_x * scale_x).floor().min(scale_x) as i32;
-        let y = (lin_y * scale_y).floor().min(scale_y) as i32;
-        let z = (lin_z * scale_z).floor().min(scale_z) as i32;
+        let x = Generic.floor(lin_x * scale_x).min(scale_x) as i32;
+        let y = Generic.floor(lin_y * scale_y).min(scale_y) as i32;
+        let z = Generic.floor(lin_z * scale_z).min(scale_z) as i32;
 
-        let x_n = (lin_x * scale_x).ceil().min(scale_x) as i32;
-        let y_n = (lin_y * scale_y).ceil().min(scale_y) as i32;
-        let z_n = (lin_z * scale_z).ceil().min(scale_z) as i32;
+        let x_n = Generic.ceil(lin_x * scale_x).min(scale_x) as i32;
+        let y_n = Generic.ceil(lin_y * scale_y).min(scale_y) as i32;
+        let z_n = Generic.ceil(lin_z * scale_z).min(scale_z) as i32;
 
         let rx = lin_x * scale_x - x as f32;
         let ry = lin_y * scale_y - y as f32;
@@ -1177,13 +1188,13 @@ impl Cube<'_> {
         let scale_y = (self.grid_size[1] as i32 - 1) as f32;
         let scale_z = (self.grid_size[2] as i32 - 1) as f32;
 
-        let x = (lin_x * scale_x).floor().min(scale_x) as i32;
-        let y = (lin_y * scale_y).floor().min(scale_y) as i32;
-        let z = (lin_z * scale_z).floor().min(scale_z) as i32;
+        let x = Generic.floor(lin_x * scale_x).min(scale_x) as i32;
+        let y = Generic.floor(lin_y * scale_y).min(scale_y) as i32;
+        let z = Generic.floor(lin_z * scale_z).min(scale_z) as i32;
 
-        let x_n = (lin_x * scale_x).ceil().min(scale_x) as i32;
-        let y_n = (lin_y * scale_y).ceil().min(scale_y) as i32;
-        let z_n = (lin_z * scale_z).ceil().min(scale_z) as i32;
+        let x_n = Generic.ceil(lin_x * scale_x).min(scale_x) as i32;
+        let y_n = Generic.ceil(lin_y * scale_y).min(scale_y) as i32;
+        let z_n = Generic.ceil(lin_z * scale_z).min(scale_z) as i32;
 
         let dr = lin_x * scale_x - x as f32;
         let dg = lin_y * scale_y - y as f32;
@@ -1343,5 +1354,61 @@ impl Cube<'_> {
                 y_stride: self.y_stride,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod hypercube_tests {
+    use super::*;
+
+    #[test]
+    fn hypercube_with_different_axis_sizes() {
+        let grid = [2u8, 3, 4, 5];
+        let mut table = Vec::new();
+        for x in 0..grid[0] {
+            for y in 0..grid[1] {
+                for z in 0..grid[2] {
+                    for w in 0..grid[3] {
+                        // Three outputs that tell all four coordinates apart.
+                        table.push(x as f32 * 10. + y as f32);
+                        table.push(z as f32);
+                        table.push(w as f32);
+                    }
+                }
+            }
+        }
+        let cube = Hypercube::new_hypercube(&table, grid, 3).unwrap();
+        for x in 0..grid[0] {
+            for y in 0..grid[1] {
+                for z in 0..grid[2] {
+                    for w in 0..grid[3] {
+                        let at = |v: u8, n: u8| v as f32 / (n - 1) as f32;
+                        let (lx, ly, lz, lw) = (
+                            at(x, grid[0]),
+                            at(y, grid[1]),
+                            at(z, grid[2]),
+                            at(w, grid[3]),
+                        );
+                        let expected = [x as f32 * 10. + y as f32, z as f32, w as f32];
+                        let linear = cube.quadlinear_vec3(lx, ly, lz, lw);
+                        for (a, b) in linear.v.iter().zip(expected) {
+                            assert!((a - b).abs() < 1e-3, "node {x} {y} {z} {w}: {a} != {b}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A table that ends inside its last node is not a table.
+    #[test]
+    fn truncated_tables_are_rejected() {
+        let table = [0f32; 4 * 3 * 2 * 2 * 3];
+        assert!(Hypercube::new_hypercube(&table, [4, 3, 2, 2], 3).is_ok());
+        assert!(Hypercube::new_hypercube(&table[..142], [4, 3, 2, 2], 3).is_err());
+        assert!(Hypercube::new_hypercube(&table[..141], [4, 3, 2, 2], 3).is_err());
+        let table = [0f32; 4 * 3 * 2 * 3];
+        assert!(Cube::new_cube(&table, [4, 3, 2], 3).is_ok());
+        assert!(Cube::new_cube(&table[..70], [4, 3, 2], 3).is_err());
     }
 }

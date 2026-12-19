@@ -27,7 +27,8 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "lut")]
-use crate::{CmsError, InPlaceStage, Lab, Xyz};
+use crate::backend::{Backend, BackendStage};
+use crate::{CmsError, Lab, Xyz};
 
 /// Upper bound of normalized PCS Lab after the v2 -> v4 rescale.
 ///
@@ -54,11 +55,12 @@ pub(crate) fn clamped_pcs_lab(l: f32, a: f32, b: f32) -> Lab {
 #[derive(Default)]
 pub(crate) struct StageLabToXyz {}
 
-impl InPlaceStage for StageLabToXyz {
-    fn transform(&self, dst: &mut [f32]) -> Result<(), CmsError> {
+impl BackendStage for StageLabToXyz {
+    #[inline(always)]
+    fn transform_in(&self, backend: impl Backend, dst: &mut [f32]) -> Result<(), CmsError> {
         for dst in dst.as_chunks_mut::<3>().0.iter_mut() {
             let lab = clamped_pcs_lab(dst[0], dst[1], dst[2]);
-            let xyz = lab.to_pcs_xyz();
+            let xyz = lab.to_pcs_xyz_in(backend);
             dst[0] = xyz.x;
             dst[1] = xyz.y;
             dst[2] = xyz.z;
@@ -70,11 +72,12 @@ impl InPlaceStage for StageLabToXyz {
 #[derive(Default)]
 pub(crate) struct StageXyzToLab {}
 
-impl InPlaceStage for StageXyzToLab {
-    fn transform(&self, dst: &mut [f32]) -> Result<(), CmsError> {
+impl BackendStage for StageXyzToLab {
+    #[inline(always)]
+    fn transform_in(&self, backend: impl Backend, dst: &mut [f32]) -> Result<(), CmsError> {
         for dst in dst.as_chunks_mut::<3>().0.iter_mut() {
             let xyz = Xyz::new(dst[0], dst[1], dst[2]);
-            let lab = Lab::from_pcs_xyz(xyz);
+            let lab = Lab::from_pcs_xyz_in(backend, xyz);
             dst[0] = lab.l;
             dst[1] = lab.a;
             dst[2] = lab.b;
@@ -86,6 +89,8 @@ impl InPlaceStage for StageXyzToLab {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::InPlaceStage;
+    use crate::backend::{Kernel, dispatch};
 
     fn lab_to_xyz(v: [f32; 3]) -> [f32; 3] {
         let mut v = v;
@@ -111,7 +116,16 @@ mod tests {
         assert_ne!(lab_to_xyz([PCS_LAB_MAX; 3]), lab_to_xyz([1.0; 3]));
         // In-range values are untouched.
         let lab = [0.5, 0.25, 0.75];
-        let expected = Lab::new(lab[0], lab[1], lab[2]).to_pcs_xyz();
+        // The stage runs with the backend that the processor has.
+        struct Unclamped(Lab);
+        impl Kernel for Unclamped {
+            type Output = Xyz;
+            #[inline(always)]
+            fn run(self, backend: impl Backend) -> Xyz {
+                self.0.to_pcs_xyz_in(backend)
+            }
+        }
+        let expected = dispatch(Unclamped(Lab::new(lab[0], lab[1], lab[2])));
         assert_eq!(lab_to_xyz(lab), [expected.x, expected.y, expected.z]);
     }
 }
