@@ -38,6 +38,8 @@ pub(crate) unsafe trait Is128BitsUnaligned {}
 unsafe impl Is128BitsUnaligned for [u16; 8] {}
 
 unsafe impl Is128BitsUnaligned for [i32; 4] {}
+unsafe impl Is128BitsUnaligned for [u32; 4] {}
+unsafe impl Is128BitsUnaligned for [u8; 16] {}
 
 /// Marker for values that can receive an unaligned 256-bit SIMD store.
 ///
@@ -69,77 +71,77 @@ pub(crate) mod x86 {
     }
 
     // This can use the std intrinsic directly once MSRV is >1.90.
-    /// Gamma stage of 8 pixels with RGBA destination: looks up positions `x`, packed
+    /// Gamma stage of 4 pixels with RGBA destination: looks up positions `x`, packed
     /// as `r | g << 16 | b << 32`, and stores the pixels. Alpha is the highest byte of
     /// the source pixels `px`, unless the pixels are `opaque`.
-    /// `dst` holds 8 pixels, anything shorter is left partly unwritten.
+    /// `dst` holds 4 pixels, anything shorter is left unwritten.
     #[inline]
     #[target_feature(enable = "sse4.1")]
-    pub(crate) fn _mm_gamma_rgba_x8(
+    pub(crate) fn _mm_gamma_rgba_x4(
         gamma: &[u8; 65536],
-        x: &[u64; 8],
-        px: &[u32; 8],
+        x: &[u64; 4],
+        px: &[u32; 4],
         opaque: bool,
         dst: &mut [u8],
     ) {
         let g = |p: usize, c: usize| gamma[(x[p] >> (16 * c)) as u16 as usize] as i32;
-        // 4 pixels, alpha bytes stay zero.
-        let half = |p: usize| {
-            let v = arch::_mm_cvtsi32_si128(g(p, 0));
-            let v = arch::_mm_insert_epi8::<1>(v, g(p, 1));
-            let v = arch::_mm_insert_epi8::<2>(v, g(p, 2));
-            let v = arch::_mm_insert_epi8::<4>(v, g(p + 1, 0));
-            let v = arch::_mm_insert_epi8::<5>(v, g(p + 1, 1));
-            let v = arch::_mm_insert_epi8::<6>(v, g(p + 1, 2));
-            let v = arch::_mm_insert_epi8::<8>(v, g(p + 2, 0));
-            let v = arch::_mm_insert_epi8::<9>(v, g(p + 2, 1));
-            let v = arch::_mm_insert_epi8::<10>(v, g(p + 2, 2));
-            let v = arch::_mm_insert_epi8::<12>(v, g(p + 3, 0));
-            let v = arch::_mm_insert_epi8::<13>(v, g(p + 3, 1));
-            arch::_mm_insert_epi8::<14>(v, g(p + 3, 2))
-        };
+        // Alpha bytes stay zero.
+        let v = arch::_mm_cvtsi32_si128(g(0, 0));
+        let v = arch::_mm_insert_epi8::<1>(v, g(0, 1));
+        let v = arch::_mm_insert_epi8::<2>(v, g(0, 2));
+        let v = arch::_mm_insert_epi8::<4>(v, g(1, 0));
+        let v = arch::_mm_insert_epi8::<5>(v, g(1, 1));
+        let v = arch::_mm_insert_epi8::<6>(v, g(1, 2));
+        let v = arch::_mm_insert_epi8::<8>(v, g(2, 0));
+        let v = arch::_mm_insert_epi8::<9>(v, g(2, 1));
+        let v = arch::_mm_insert_epi8::<10>(v, g(2, 2));
+        let v = arch::_mm_insert_epi8::<12>(v, g(3, 0));
+        let v = arch::_mm_insert_epi8::<13>(v, g(3, 1));
+        let v = arch::_mm_insert_epi8::<14>(v, g(3, 2));
         let mask = arch::_mm_set1_epi32(0xff00_0000u32 as i32);
-        let alpha = |k: usize| {
-            if opaque {
-                mask
-            } else {
-                let px = unsafe { arch::_mm_loadu_si128(px.as_ptr().add(k).cast()) };
-                arch::_mm_and_si128(px, mask)
-            }
+        let alpha = if opaque {
+            mask
+        } else {
+            arch::_mm_and_si128(_mm_loadu_si128(px), mask)
         };
-        let (v0, v1) = (
-            arch::_mm_or_si128(half(0), alpha(0)),
-            arch::_mm_or_si128(half(4), alpha(4)),
-        );
-        for (dst, v) in dst.as_chunks_mut::<16>().0.iter_mut().zip([v0, v1]) {
-            unsafe { arch::_mm_storeu_si128(ptr::from_mut(dst).cast(), v) }
+        if let Some(dst) = dst.first_chunk_mut::<16>() {
+            _mm_storeu_si128(dst, arch::_mm_or_si128(v, alpha));
         }
     }
 
-    /// Gamma stage of 8 pixels with RGB destination: looks up positions `x`, packed
+    /// Gamma stage of 4 pixels with RGB destination: looks up positions `x`, packed
     /// as `r | g << 16 | b << 32`, and stores the pixels.
     ///
     /// Every table byte is inserted right at its place in the output, so the
     /// pixels are never assembled in general purpose registers.
     #[inline]
     #[target_feature(enable = "sse4.1")]
-    pub(crate) fn _mm_gamma_rgb_x8(gamma: &[u8; 65536], x: &[u64; 8], dst: &mut [u8; 24]) {
+    pub(crate) fn _mm_gamma_rgb_x4(gamma: &[u8; 65536], x: &[u64; 4], dst: &mut [u8; 12]) {
         // Byte `i` of the output is channel `i % 3` of pixel `i / 3`.
         let g = |i: usize| gamma[(x[i / 3] >> (16 * (i % 3))) as u16 as usize] as i32;
-        let word = |i: usize| {
-            let v = arch::_mm_cvtsi32_si128(g(i));
-            let v = arch::_mm_insert_epi8::<1>(v, g(i + 1));
-            let v = arch::_mm_insert_epi8::<2>(v, g(i + 2));
-            let v = arch::_mm_insert_epi8::<3>(v, g(i + 3));
-            let v = arch::_mm_insert_epi8::<4>(v, g(i + 4));
-            let v = arch::_mm_insert_epi8::<5>(v, g(i + 5));
-            let v = arch::_mm_insert_epi8::<6>(v, g(i + 6));
-            arch::_mm_insert_epi8::<7>(v, g(i + 7))
-        };
-        let (w0, w1, w2) = (word(0), word(8), word(16));
-        for (dst, w) in dst.as_chunks_mut::<8>().0.iter_mut().zip([w0, w1, w2]) {
-            unsafe { arch::_mm_storel_epi64(ptr::from_mut(dst).cast(), w) }
+        let v = arch::_mm_cvtsi32_si128(g(0));
+        let v = arch::_mm_insert_epi8::<1>(v, g(1));
+        let v = arch::_mm_insert_epi8::<2>(v, g(2));
+        let v = arch::_mm_insert_epi8::<3>(v, g(3));
+        let v = arch::_mm_insert_epi8::<4>(v, g(4));
+        let v = arch::_mm_insert_epi8::<5>(v, g(5));
+        let v = arch::_mm_insert_epi8::<6>(v, g(6));
+        let v = arch::_mm_insert_epi8::<7>(v, g(7));
+        let w = arch::_mm_cvtsi32_si128(g(8));
+        let w = arch::_mm_insert_epi8::<1>(w, g(9));
+        let w = arch::_mm_insert_epi8::<2>(w, g(10));
+        let w = arch::_mm_insert_epi8::<3>(w, g(11));
+        let (low, high) = dst.split_at_mut(8);
+        // Through a general purpose register: it is faster than the vector
+        // store in the AVX kernels.
+        #[cfg(target_arch = "x86_64")]
+        low.copy_from_slice(&arch::_mm_cvtsi128_si64(v).to_le_bytes());
+        // SAFETY: `low` holds 8 bytes.
+        #[cfg(target_arch = "x86")]
+        unsafe {
+            arch::_mm_storel_epi64(low.as_mut_ptr().cast(), v)
         }
+        high.copy_from_slice(&arch::_mm_cvtsi128_si32(w).to_le_bytes());
     }
 
     #[inline]

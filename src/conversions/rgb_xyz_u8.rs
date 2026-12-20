@@ -31,6 +31,13 @@ use crate::{CmsError, Layout};
 
 /// Pixels converted per iteration: lookups of the whole group are issued before
 /// any store, so they overlap.
+///
+/// The positions of a group, the tables and the buffers are all live at once.
+/// x86 has 15 general purpose registers: with 8 pixels some of that goes to
+/// the stack, and the speed depends on what the compiler picks.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) const GROUP: usize = 4;
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
 pub(crate) const GROUP: usize = 8;
 
 /// The linearization table is merged with the adaptation matrix: each entry holds

@@ -4,7 +4,7 @@
  * // Use of this source code is governed by a BSD-style
  * // license that can be found in the LICENSE file.
  */
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use lcms2::{Intent, PixelFormat, Profile, Transform};
 use moxcms::{ColorProfile, Layout, TransformOptions};
 use std::fs;
@@ -63,7 +63,6 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     c.bench_function("moxcms: inplace RGB -> RGB", |b| {
         let color_profile = ColorProfile::new_from_slice(&src_icc_profile).unwrap();
         let dest_profile = ColorProfile::new_srgb();
-        let mut dst = vec![0u8; rgb.len()];
         let transform = color_profile
             .create_in_place_transform_8bit(
                 Layout::Rgb,
@@ -74,9 +73,12 @@ pub fn criterion_benchmark(c: &mut Criterion) {
                 },
             )
             .unwrap();
-        b.iter(|| {
-            transform.transform(&mut dst).unwrap();
-        })
+        // Each run starts from the image: the copy is not measured.
+        b.iter_batched_ref(
+            || rgb.to_vec(),
+            |in_out| transform.transform(in_out).unwrap(),
+            BatchSize::LargeInput,
+        )
     });
 
     c.bench_function("moxcms: RGBA -> RGBA", |b| {
@@ -102,7 +104,6 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     c.bench_function("moxcms: in_place RGBA -> RGBA", |b| {
         let color_profile = ColorProfile::new_from_slice(&src_icc_profile).unwrap();
         let dest_profile = ColorProfile::new_srgb();
-        let mut dst = vec![0u8; rgba.len()];
         let transform = color_profile
             .create_in_place_transform_8bit(
                 Layout::Rgba,
@@ -113,9 +114,12 @@ pub fn criterion_benchmark(c: &mut Criterion) {
                 },
             )
             .unwrap();
-        b.iter(|| {
-            transform.transform(&mut dst).unwrap();
-        })
+        // Each run starts from the image: the copy is not measured.
+        b.iter_batched_ref(
+            || rgba.to_vec(),
+            |in_out| transform.transform(in_out).unwrap(),
+            BatchSize::LargeInput,
+        )
     });
 
     c.bench_function("lcms2: RGB -> RGB", |b| {
