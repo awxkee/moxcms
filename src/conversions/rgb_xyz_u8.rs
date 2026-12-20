@@ -40,6 +40,19 @@ pub(crate) const GROUP: usize = 4;
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
 pub(crate) const GROUP: usize = 8;
 
+/// Positions in the gamma table of the 3 output channels, in one word:
+/// what the first stage of a pixel makes for the gamma stage.
+pub(crate) trait Positions {
+    /// Lowest bit of the position of every channel. A position is 16 bits.
+    const SHIFTS: [u32; 3];
+}
+
+/// The position in the word `x` that starts at the bit `shift`.
+#[inline(always)]
+pub(crate) fn position(x: u64, shift: u32) -> usize {
+    (x >> shift) as u16 as usize
+}
+
 /// The linearization table is merged with the adaptation matrix: each entry holds
 /// the linear value already multiplied by its matrix column. Summing one entry
 /// per channel yields the matrix product.
@@ -49,7 +62,7 @@ pub(crate) struct MatrixShaperU8<V> {
     pub(crate) gamma_lut: usize,
 }
 
-impl<V> MatrixShaperU8<V> {
+impl<V: Positions> MatrixShaperU8<V> {
     /// First stage of a pixel: linearization and the matrix, done by `kernel`.
     /// Returns positions in the gamma table.
     #[inline(always)]
@@ -69,9 +82,10 @@ impl<V> MatrixShaperU8<V> {
     fn finish<const SRC_LAYOUT: u8, const DST_LAYOUT: u8>(&self, px: u32, x: u64) -> u32 {
         let src_cn = Layout::from(SRC_LAYOUT);
         let dst_cn = Layout::from(DST_LAYOUT);
-        let mut v = ((self.gamma[x as u16 as usize] as u32) << (dst_cn.r_i() * 8))
-            | ((self.gamma[(x >> 16) as u16 as usize] as u32) << (dst_cn.g_i() * 8))
-            | ((self.gamma[(x >> 32) as u16 as usize] as u32) << (dst_cn.b_i() * 8));
+        let [r, g, b] = V::SHIFTS;
+        let mut v = ((self.gamma[position(x, r)] as u32) << (dst_cn.r_i() * 8))
+            | ((self.gamma[position(x, g)] as u32) << (dst_cn.g_i() * 8))
+            | ((self.gamma[position(x, b)] as u32) << (dst_cn.b_i() * 8));
         if dst_cn.channels() == 4 {
             let a = if src_cn.channels() == 4 {
                 (px >> (src_cn.a_i() * 8)) as u8
@@ -131,7 +145,7 @@ impl<V> MatrixShaperU8<V> {
     /// Runs the transform over `src`.
     ///
     /// `kernel` receives the table entries of one pixel and returns positions
-    /// in the gamma table packed as `r | g << 16 | b << 32`, already clamped.
+    /// in the gamma table packed as [Positions] of `V` tells, already clamped.
     /// `gamma_rgb` and `gamma_rgba` are the gamma stage of a group with RGB and RGBA
     /// destination, see [gamma_rgb_group] and [GammaRgba].
     #[inline(always)]
@@ -249,7 +263,7 @@ fn load_group(src: &[u8], channels: usize) -> [u32; GROUP] {
 }
 
 /// Gamma stage of [GROUP] pixels with RGBA destination: looks up positions,
-/// packed as `r | g << 16 | b << 32`, and stores the pixels. Alpha is the highest
+/// packed as the kernel makes them, and stores the pixels. Alpha is the highest
 /// byte of the source pixels, unless the flag tells that the pixels are opaque.
 pub(crate) type GammaRgba = fn(&[u8; 65536], &[u64; GROUP], &[u32; GROUP], bool, &mut [u8]);
 
@@ -257,16 +271,21 @@ pub(crate) type GammaRgba = fn(&[u8; 65536], &[u64; GROUP], &[u32; GROUP], bool,
 pub(crate) const SHARED_GAMMA_RGBA: Option<GammaRgba> = None;
 
 /// Gamma stage of [GROUP] pixels with RGB destination: looks up positions `x`,
-/// packed as `r | g << 16 | b << 32`, and stores the pixels.
+/// that start at the bits `shifts` of a word, and stores the pixels.
 ///
 /// Whole words are stored: the spare byte is overwritten by the next pixel
 /// of the group.
 #[inline(always)]
-pub(crate) fn gamma_rgb_group(gamma: &[u8; 65536], x: &[u64; GROUP], dst: &mut [u8; GROUP * 3]) {
+pub(crate) fn gamma_rgb_group(
+    gamma: &[u8; 65536],
+    x: &[u64; GROUP],
+    shifts: [u32; 3],
+    dst: &mut [u8; GROUP * 3],
+) {
     let px = |x: u64| {
-        (gamma[x as u16 as usize] as u32)
-            | ((gamma[(x >> 16) as u16 as usize] as u32) << 8)
-            | ((gamma[(x >> 32) as u16 as usize] as u32) << 16)
+        (gamma[position(x, shifts[0])] as u32)
+            | ((gamma[position(x, shifts[1])] as u32) << 8)
+            | ((gamma[position(x, shifts[2])] as u32) << 16)
     };
     let (head, last) = x.split_at(GROUP - 1);
     for (k, &x) in head.iter().enumerate() {

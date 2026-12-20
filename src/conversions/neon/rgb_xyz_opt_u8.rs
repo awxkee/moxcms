@@ -30,7 +30,7 @@
 #[cfg(feature = "in_place")]
 use crate::InPlaceTransformExecutor;
 use crate::conversions::rgb_xyz_opt_u8::MatrixShaperU8Float;
-use crate::conversions::rgb_xyz_u8::{SHARED_GAMMA_RGBA, gamma_rgb_group};
+use crate::conversions::rgb_xyz_u8::{Positions, SHARED_GAMMA_RGBA, gamma_rgb_group};
 use crate::conversions::simd::aarch64::vld1q_f32;
 use crate::{CmsError, TransformExecutor};
 use std::arch::aarch64::*;
@@ -54,7 +54,7 @@ impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8>
                 let v = vcvtnq_u32_f32(vminq_f32(v, v_scale));
                 vget_lane_u64::<0>(vreinterpret_u64_u16(vmovn_u32(v)))
             },
-            gamma_rgb_group,
+            |gamma, x, dst| gamma_rgb_group(gamma, x, <[f32; 4]>::SHIFTS, dst),
             SHARED_GAMMA_RGBA,
         )
     }
@@ -71,7 +71,7 @@ impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8>
                 let v = vcvtnq_u32_f32(vminq_f32(v, v_scale));
                 vget_lane_u64::<0>(vreinterpret_u64_u16(vmovn_u32(v)))
             },
-            gamma_rgb_group,
+            |gamma, x, dst| gamma_rgb_group(gamma, x, <[f32; 4]>::SHIFTS, dst),
             SHARED_GAMMA_RGBA,
         )
     }

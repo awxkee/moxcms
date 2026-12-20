@@ -28,7 +28,7 @@
  */
 #[cfg(feature = "in_place")]
 use crate::InPlaceTransformExecutor;
-use crate::conversions::rgb_xyz_u8::MatrixShaperU8;
+use crate::conversions::rgb_xyz_u8::{MatrixShaperU8, Positions};
 use crate::conversions::rgbxyz::TransformMatrixShaperOptimized;
 use crate::helpers::boxed_array;
 use crate::{CmsError, Layout, TransformExecutor};
@@ -36,16 +36,33 @@ use std::sync::Arc;
 
 /// Fixed point matrix shaper for 8-bit storage.
 ///
-/// A table entry holds the positions in the gamma table of all 3 output channels
-/// as 16-bit lanes of one word, packed as `r | g << 16 | b << 32`, so the matrix
-/// is the sum of 3 words, see [sum_positions].
+/// A table entry holds the terms of all 3 output channels as lanes of one word,
+/// so the matrix is the sum of 3 words, see [sum_positions]. A lane is [LANE]
+/// bits: the position in the gamma table over [FRACTION] bits of its fraction.
+/// The terms are summed with the fraction and the half that the first channel
+/// carries, so the position is the sum rounded once, not a sum of rounded terms.
 pub(crate) type MatrixShaperU8Q2_13 = MatrixShaperU8<u64>;
+
+/// Bits of a lane, and those of them that are the fraction of a position.
+const LANE: u32 = 21;
+const FRACTION: u32 = 5;
+/// The lanes end at the highest bit of the word: the last position is
+/// one shift then.
+const FIRST: u32 = 64 - 3 * LANE;
+
+impl Positions for u64 {
+    const SHIFTS: [u32; 3] = [
+        FIRST + FRACTION,
+        FIRST + LANE + FRACTION,
+        FIRST + 2 * LANE + FRACTION,
+    ];
+}
 
 /// Positions that the range `[0, 1]` takes in the gamma table.
 const RESOLUTION: f32 = 16384.;
 
 /// First stage of a pixel: lanes of the entries never carry into each other,
-/// and any lane is a valid position in the gamma table.
+/// and what any lane holds over its fraction is a valid position in the gamma table.
 #[inline(always)]
 pub(crate) fn sum_positions(r: &u64, g: &u64, b: &u64) -> u64 {
     r.wrapping_add(*g).wrapping_add(*b)
@@ -89,7 +106,9 @@ impl MatrixShaperU8<u64> {
         let bias = (-low * scale).ceil() + 4.;
 
         let mut linear = [(); 3].map(|_| boxed_array::<u64, 256>(0));
-        let lane = |v: f32| v.round().clamp(0., 65535.);
+        // A lane in units of the fraction.
+        let unit = (1u32 << FRACTION) as f32;
+        let lane = |v: f32| v.round().clamp(0., ((1u32 << LANE) - 1) as f32);
         let [t0, t1, t2] = &mut linear;
         for (j, row) in m.v.iter().enumerate() {
             // Every term is offset to be non-negative, the first channel
@@ -99,13 +118,15 @@ impl MatrixShaperU8<u64> {
             let row_sum = row[0] + row[1] + row[2];
             let entries = t0.iter_mut().zip(t1.iter_mut()).zip(t2.iter_mut());
             for (((d0, d1), d2), &l) in entries.zip(profile.linear.iter()) {
-                let e1 = lane(l * row[1] * scale + o1);
-                let e2 = lane(l * row[2] * scale + o2);
+                let e1 = lane((l * row[1] * scale + o1) * unit);
+                let e2 = lane((l * row[2] * scale + o2) * unit);
                 // The first channel takes what is left of the rounded sum of the row:
                 // rounding errors of the terms cancel out for equal channels, so
-                // neutral colors stay neutral.
-                let e0 = lane((l * row_sum * scale + bias).round() - e1 - e2);
-                let shift = j * 16;
+                // neutral colors stay neutral. Its half of a position makes
+                // the sum without the fraction the nearest position.
+                let sum = ((l * row_sum * scale + bias + 0.5) * unit).round();
+                let e0 = lane(sum - e1 - e2);
+                let shift = (FIRST + j as u32 * LANE) as usize;
                 *d0 |= (e0 as u64) << shift;
                 *d1 |= (e1 as u64) << shift;
                 *d2 |= (e2 as u64) << shift;
@@ -188,7 +209,7 @@ impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8> TransformExecutor<u8>
             src,
             dst,
             sum_positions,
-            gamma_rgb_group,
+            |gamma, x, dst| gamma_rgb_group(gamma, x, u64::SHIFTS, dst),
             SHARED_GAMMA_RGBA,
         )
     }
@@ -210,7 +231,7 @@ impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8> InPlaceTransformExecutor<u8>
         self.profile.transform_in_place::<SRC_LAYOUT>(
             in_out,
             sum_positions,
-            gamma_rgb_group,
+            |gamma, x, dst| gamma_rgb_group(gamma, x, u64::SHIFTS, dst),
             SHARED_GAMMA_RGBA,
         )
     }
@@ -268,6 +289,7 @@ create_rgb_xyz_q2_13_u8_in_place_executor!(
 mod tests {
     use super::*;
     use crate::Matrix3f;
+    use crate::conversions::rgb_xyz_u8::position;
 
     /// Converts a grid of colors with the packed tables and returns the largest
     /// difference to the matrix evaluated directly.
@@ -302,7 +324,7 @@ mod tests {
                         let v = (row[0] * r as f32 + row[1] * g as f32 + row[2] * b as f32)
                             .round()
                             .clamp(0., 255.) as i32;
-                        let got = shaper.gamma[(x >> (j * 16)) as u16 as usize] as i32;
+                        let got = shaper.gamma[position(x, u64::SHIFTS[j])] as i32;
                         worst = worst.max((got - v).abs());
                     }
                 }
@@ -346,8 +368,8 @@ mod tests {
                 &shaper.linear[1][v],
                 &shaper.linear[2][v],
             );
-            assert_eq!(x as u16, (x >> 16) as u16);
-            assert_eq!(x as u16, (x >> 32) as u16);
+            let [r, g, b] = u64::SHIFTS.map(|shift| position(x, shift));
+            assert_eq!((r, r), (g, b));
         }
     }
 
@@ -382,7 +404,11 @@ mod tests {
                 &shaper.linear[2][v],
             );
             let expected = (v as f32 / 8.).round() as u8;
-            assert_eq!(shaper.gamma[x as u16 as usize], expected, "value {v}");
+            assert_eq!(
+                shaper.gamma[position(x, u64::SHIFTS[0])],
+                expected,
+                "value {v}"
+            );
         }
     }
 

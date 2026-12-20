@@ -28,7 +28,7 @@
  */
 #[cfg(feature = "in_place")]
 use crate::InPlaceTransformExecutor;
-use crate::conversions::rgb_xyz_u8::MatrixShaperU8;
+use crate::conversions::rgb_xyz_u8::{MatrixShaperU8, Positions};
 use crate::conversions::rgbxyz::TransformMatrixShaperOptimized;
 use crate::helpers::boxed_array;
 use crate::{CmsError, Layout, TransformExecutor};
@@ -36,6 +36,11 @@ use std::sync::Arc;
 
 /// Floating point matrix shaper for 8-bit storage.
 pub(crate) type MatrixShaperU8Float = MatrixShaperU8<[f32; 4]>;
+
+/// The kernels narrow the 3 positions to 16 bits each, one after another.
+impl Positions for [f32; 4] {
+    const SHIFTS: [u32; 3] = [0, 16, 32];
+}
 
 impl MatrixShaperU8<[f32; 4]> {
     pub(crate) fn new<const LINEAR_CAP: usize>(

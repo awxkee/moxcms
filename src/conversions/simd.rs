@@ -71,8 +71,8 @@ pub(crate) mod x86 {
     }
 
     // This can use the std intrinsic directly once MSRV is >1.90.
-    /// Gamma stage of 4 pixels with RGBA destination: looks up positions `x`, packed
-    /// as `r | g << 16 | b << 32`, and stores the pixels. Alpha is the highest byte of
+    /// Gamma stage of 4 pixels with RGBA destination: looks up positions `x`, that
+    /// start at the bits `shifts` of a word, and stores the pixels. Alpha is the highest byte of
     /// the source pixels `px`, unless the pixels are `opaque`.
     /// `dst` holds 4 pixels, anything shorter is left unwritten.
     #[inline]
@@ -80,11 +80,12 @@ pub(crate) mod x86 {
     pub(crate) fn _mm_gamma_rgba_x4(
         gamma: &[u8; 65536],
         x: &[u64; 4],
+        shifts: [u32; 3],
         px: &[u32; 4],
         opaque: bool,
         dst: &mut [u8],
     ) {
-        let g = |p: usize, c: usize| gamma[(x[p] >> (16 * c)) as u16 as usize] as i32;
+        let g = |p: usize, c: usize| gamma[(x[p] >> shifts[c]) as u16 as usize] as i32;
         // Alpha bytes stay zero.
         let v = arch::_mm_cvtsi32_si128(g(0, 0));
         let v = arch::_mm_insert_epi8::<1>(v, g(0, 1));
@@ -109,16 +110,21 @@ pub(crate) mod x86 {
         }
     }
 
-    /// Gamma stage of 4 pixels with RGB destination: looks up positions `x`, packed
-    /// as `r | g << 16 | b << 32`, and stores the pixels.
+    /// Gamma stage of 4 pixels with RGB destination: looks up positions `x`, that
+    /// start at the bits `shifts` of a word, and stores the pixels.
     ///
     /// Every table byte is inserted right at its place in the output, so the
     /// pixels are never assembled in general purpose registers.
     #[inline]
     #[target_feature(enable = "sse4.1")]
-    pub(crate) fn _mm_gamma_rgb_x4(gamma: &[u8; 65536], x: &[u64; 4], dst: &mut [u8; 12]) {
+    pub(crate) fn _mm_gamma_rgb_x4(
+        gamma: &[u8; 65536],
+        x: &[u64; 4],
+        shifts: [u32; 3],
+        dst: &mut [u8; 12],
+    ) {
         // Byte `i` of the output is channel `i % 3` of pixel `i / 3`.
-        let g = |i: usize| gamma[(x[i / 3] >> (16 * (i % 3))) as u16 as usize] as i32;
+        let g = |i: usize| gamma[(x[i / 3] >> shifts[i % 3]) as u16 as usize] as i32;
         let v = arch::_mm_cvtsi32_si128(g(0));
         let v = arch::_mm_insert_epi8::<1>(v, g(1));
         let v = arch::_mm_insert_epi8::<2>(v, g(2));
