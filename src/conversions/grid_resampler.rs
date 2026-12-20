@@ -83,7 +83,8 @@ impl GridResampler {
     ///
     /// None if the grid can't be made here: the table is empty, or the method
     /// is not linear and the table is not one of 3 inputs made at once, or of
-    /// 4 inputs made by planes.
+    /// 4 inputs made by planes. None as well if the table is so much finer than
+    /// the grid that the nodes are faster to interpolate one by one.
     pub(crate) fn new(
         grid: &[usize],
         samples: usize,
@@ -107,6 +108,19 @@ impl GridResampler {
             return Ok(None);
         };
         if plane_len.checked_mul(samples).is_none() {
+            return Ok(None);
+        }
+
+        // Resampling an axis reads the table along all the axes before it,
+        // whatever the grid to make is: for a table much finer than the grid
+        // it is more interpolations than the nodes take one by one, and slower.
+        let (mut resampling, mut made) = (0f64, 1f64);
+        for i in (0..n).rev() {
+            made *= samples as f64;
+            resampling += made * grid[..i].iter().map(|&size| size as f64).product::<f64>();
+        }
+        let by_node = ((1u64 << n.min(32)) - 1) as f64 * made;
+        if resampling > by_node {
             return Ok(None);
         }
 
@@ -531,6 +545,21 @@ mod tests {
     /// Not monotonic and out of range on purpose.
     fn curve(axis: usize, x: f32) -> f32 {
         (x * (2.5 + axis as f32)).sin() * 0.7 + 0.45
+    }
+
+    /// A table that takes more interpolations to resample than its nodes take
+    /// one by one is not resampled.
+    #[test]
+    fn much_finer_tables_are_not_resampled() {
+        let made = |grid: &[usize], samples, by_planes| {
+            let resampler = GridResampler::new(grid, samples, by_planes, Linear, |_, _| {});
+            resampler.unwrap().is_some()
+        };
+        assert!(made(&[17; 4], 17, true));
+        assert!(made(&[33; 4], 17, true));
+        assert!(!made(&[35; 4], 17, true));
+        assert!(made(&[65; 3], 33, false));
+        assert!(!made(&[255; 3], 33, false));
     }
 
     /// The grid of a table of 3 inputs is the table interpolated at every node.

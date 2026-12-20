@@ -30,6 +30,7 @@
 #[cfg(feature = "in_place")]
 use crate::InPlaceTransformExecutor;
 use crate::conversions::rgb_xyz_q2_13_u8::{MatrixShaperU8Q2_13, sum_positions};
+use crate::conversions::rgb_xyz_u8::Positions;
 use crate::conversions::simd::x86::{_mm_gamma_rgb_x4, _mm_gamma_rgba_x4};
 use crate::{CmsError, TransformExecutor};
 
@@ -44,9 +45,9 @@ impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8> TransformShaperQ2_13AvxU8<SRC_L
             src,
             dst,
             sum_positions,
-            |gamma, x, dst| _mm_gamma_rgb_x4(gamma, x, dst),
+            |gamma, x, dst| _mm_gamma_rgb_x4(gamma, x, <u64>::SHIFTS, dst),
             Some(|gamma: &_, x: &_, px: &_, opaque, dst: &mut _| {
-                _mm_gamma_rgba_x4(gamma, x, px, opaque, dst)
+                _mm_gamma_rgba_x4(gamma, x, <u64>::SHIFTS, px, opaque, dst)
             }),
         )
     }
@@ -57,9 +58,9 @@ impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8> TransformShaperQ2_13AvxU8<SRC_L
         self.profile.transform_in_place::<SRC_LAYOUT>(
             in_out,
             sum_positions,
-            |gamma, x, dst| _mm_gamma_rgb_x4(gamma, x, dst),
+            |gamma, x, dst| _mm_gamma_rgb_x4(gamma, x, <u64>::SHIFTS, dst),
             Some(|gamma: &_, x: &_, px: &_, opaque, dst: &mut _| {
-                _mm_gamma_rgba_x4(gamma, x, px, opaque, dst)
+                _mm_gamma_rgba_x4(gamma, x, <u64>::SHIFTS, px, opaque, dst)
             }),
         )
     }
