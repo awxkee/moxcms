@@ -68,7 +68,7 @@ impl ToneReprCurve {
                 }
                 if lut.len() == 1 {
                     let gamma = u8_fixed_8number_to_float(lut[0]);
-                    return Ok(Box::new(ToneCurveEvaluatorPureGamma::new(gamma)));
+                    return Ok(make_pure_gamma_evaluator(gamma));
                 }
                 let converted_curve = lut.iter().map(|&x| x as f32 / 65535.0).collect::<Vec<_>>();
                 Ok(Box::new(ToneCurveLutEvaluator {
@@ -108,7 +108,7 @@ impl ToneReprCurve {
                 }
                 if lut.len() == 1 {
                     let gamma = 1. / u8_fixed_8number_to_float(lut[0]);
-                    return Ok(Box::new(ToneCurveEvaluatorPureGamma::new(gamma)));
+                    return Ok(make_pure_gamma_evaluator(gamma));
                 }
                 let inverted_lut = invert_lut(lut, 16384);
                 let converted_curve = inverted_lut
@@ -1282,7 +1282,7 @@ impl ColorProfile {
                 }
                 if lut.len() == 1 {
                     let gamma = 1. / u8_fixed_8number_to_float(lut[0]);
-                    return Some(Box::new(ToneCurveEvaluatorPureGamma::new(gamma)));
+                    return Some(make_pure_gamma_evaluator(gamma));
                 }
                 None
             }
@@ -1437,7 +1437,7 @@ impl ColorProfile {
                 }
                 if lut.len() == 1 {
                     let gamma = u8_fixed_8number_to_float(lut[0]);
-                    return Some(Some(Box::new(ToneCurveEvaluatorPureGamma::new(gamma))));
+                    return Some(Some(make_pure_gamma_evaluator(gamma)));
                 }
             }
             ToneReprCurve::Parametric(params) => {
@@ -1487,6 +1487,15 @@ pub(crate) struct ToneCurveParametricEvaluator {
     parametric: ParametricCurve,
 }
 
+fn make_pure_gamma_evaluator(gamma: f32) -> Box<dyn ToneCurveEvaluator + Send + Sync> {
+    if gamma == 1. {
+        // `dirty_powf(x, 1.)` is inexact: 8 ulp off at `x = 0.0029144732`.
+        Box::new(ToneCurveEvaluatorClampedLinear {})
+    } else {
+        Box::new(ToneCurveEvaluatorPureGamma::new(gamma))
+    }
+}
+
 /// Pure gamma `x^gamma`; `x <= 0` maps to 0, like a type 0 parametric curve.
 pub(crate) struct ToneCurveEvaluatorPureGamma {
     gamma: f32,
@@ -1503,15 +1512,14 @@ impl ToneCurveEvaluatorPureGamma {
 
     #[inline(always)]
     fn pow(&self, x: f32) -> f32 {
-        if self.gamma == 1. {
-            // `dirty_powf(x, 1.)` is inexact: 8 ulp off at `x = 0.0029144732`.
-            return x.max(0.);
-        }
         bounded_dirty_powf(x, self.gamma, self.lo, self.hi)
     }
 }
 
 pub(crate) struct ToneCurveEvaluatorLinear {}
+
+/// [`ToneCurveEvaluatorPureGamma`] with gamma 1: `x <= 0` and NaN map to 0.
+pub(crate) struct ToneCurveEvaluatorClampedLinear {}
 
 #[cfg(feature = "extended_range")]
 impl ToneCurveEvaluator for ToneCurveCicpEvaluator {
@@ -1545,6 +1553,16 @@ impl ToneCurveEvaluator for ToneCurveEvaluatorPureGamma {
 
     fn evaluate_value(&self, value: f32) -> f32 {
         self.pow(value)
+    }
+}
+
+impl ToneCurveEvaluator for ToneCurveEvaluatorClampedLinear {
+    fn evaluate_tristimulus(&self, rgb: Rgb<f32>) -> Rgb<f32> {
+        Rgb::new(rgb.r.max(0.), rgb.g.max(0.), rgb.b.max(0.))
+    }
+
+    fn evaluate_value(&self, value: f32) -> f32 {
+        value.max(0.)
     }
 }
 
