@@ -68,7 +68,7 @@ impl ToneReprCurve {
                 }
                 if lut.len() == 1 {
                     let gamma = u8_fixed_8number_to_float(lut[0]);
-                    return Ok(Box::new(ToneCurveEvaluatorPureGamma::new(gamma)));
+                    return Ok(make_pure_gamma_evaluator(gamma));
                 }
                 let converted_curve = lut.iter().map(|&x| x as f32 / 65535.0).collect::<Vec<_>>();
                 Ok(Box::new(ToneCurveLutEvaluator {
@@ -108,7 +108,7 @@ impl ToneReprCurve {
                 }
                 if lut.len() == 1 {
                     let gamma = 1. / u8_fixed_8number_to_float(lut[0]);
-                    return Ok(Box::new(ToneCurveEvaluatorPureGamma::new(gamma)));
+                    return Ok(make_pure_gamma_evaluator(gamma));
                 }
                 let inverted_lut = invert_lut(lut, 16384);
                 let converted_curve = inverted_lut
@@ -1282,7 +1282,7 @@ impl ColorProfile {
                 }
                 if lut.len() == 1 {
                     let gamma = 1. / u8_fixed_8number_to_float(lut[0]);
-                    return Some(Box::new(ToneCurveEvaluatorPureGamma::new(gamma)));
+                    return Some(make_pure_gamma_evaluator(gamma));
                 }
                 None
             }
@@ -1437,7 +1437,7 @@ impl ColorProfile {
                 }
                 if lut.len() == 1 {
                     let gamma = u8_fixed_8number_to_float(lut[0]);
-                    return Some(Some(Box::new(ToneCurveEvaluatorPureGamma::new(gamma))));
+                    return Some(Some(make_pure_gamma_evaluator(gamma)));
                 }
             }
             ToneReprCurve::Parametric(params) => {
@@ -1487,6 +1487,15 @@ pub(crate) struct ToneCurveParametricEvaluator {
     parametric: ParametricCurve,
 }
 
+fn make_pure_gamma_evaluator(gamma: f32) -> Box<dyn ToneCurveEvaluator + Send + Sync> {
+    if gamma == 1. {
+        // `dirty_powf(x, 1.)` is inexact: 8 ulp off at `x = 0.0029144732`.
+        Box::new(ToneCurveEvaluatorClampedLinear {})
+    } else {
+        Box::new(ToneCurveEvaluatorPureGamma::new(gamma))
+    }
+}
+
 /// Pure gamma `x^gamma`; `x <= 0` maps to 0, like a type 0 parametric curve.
 pub(crate) struct ToneCurveEvaluatorPureGamma {
     gamma: f32,
@@ -1508,6 +1517,9 @@ impl ToneCurveEvaluatorPureGamma {
 }
 
 pub(crate) struct ToneCurveEvaluatorLinear {}
+
+/// [`ToneCurveEvaluatorPureGamma`] with gamma 1: `x <= 0` and NaN map to 0.
+pub(crate) struct ToneCurveEvaluatorClampedLinear {}
 
 #[cfg(feature = "extended_range")]
 impl ToneCurveEvaluator for ToneCurveCicpEvaluator {
@@ -1541,6 +1553,16 @@ impl ToneCurveEvaluator for ToneCurveEvaluatorPureGamma {
 
     fn evaluate_value(&self, value: f32) -> f32 {
         self.pow(value)
+    }
+}
+
+impl ToneCurveEvaluator for ToneCurveEvaluatorClampedLinear {
+    fn evaluate_tristimulus(&self, rgb: Rgb<f32>) -> Rgb<f32> {
+        Rgb::new(rgb.r.max(0.), rgb.g.max(0.), rgb.b.max(0.))
+    }
+
+    fn evaluate_value(&self, value: f32) -> f32 {
+        value.max(0.)
     }
 }
 
@@ -1646,6 +1668,29 @@ mod tests {
             check_white!(create_transform_10bit, 1023u16, options);
             check_white!(create_transform_12bit, 4095u16, options);
             check_white!(create_transform_16bit, 65535u16, options);
+        }
+    }
+
+    #[test]
+    fn test_pure_gamma_lut_one() {
+        // `curv` with one entry, gamma 256/256.
+        let curve = ToneReprCurve::Lut(vec![256]);
+        let evaluators = [
+            curve.make_linear_evaluator().unwrap(),
+            curve.make_gamma_evaluator().unwrap(),
+        ];
+        for evaluator in evaluators.iter() {
+            for i in 1..=65535u32 {
+                let x = i as f32 / 65535.;
+                assert_eq!(evaluator.evaluate_value(x).to_bits(), x.to_bits(), "{x}");
+            }
+            for x in [0f32, -0., -0.5, f32::NAN] {
+                assert_eq!(evaluator.evaluate_value(x), 0., "{x}");
+            }
+            let rgb = evaluator.evaluate_tristimulus(Rgb::new(0.18, -0.25, 1.));
+            assert_eq!(rgb.r.to_bits(), 0.18f32.to_bits());
+            assert_eq!(rgb.g, 0.);
+            assert_eq!(rgb.b.to_bits(), 1f32.to_bits());
         }
     }
 }
