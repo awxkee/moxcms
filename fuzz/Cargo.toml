@@ -48,3 +48,10 @@ path = "safe_read_create/safe_read_create.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "capi"
+path = "capi/capi.rs"
+test = false
+doc = false
+bench = false

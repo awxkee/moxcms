@@ -251,6 +251,7 @@ jobs:
       - run: cargo install cargo-fuzz
       - run: cargo fuzz run unsafe --no-default-features --features ${{ matrix.feature }} -- -max_total_time=16
       - run: cargo fuzz run lut --no-default-features --features ${{ matrix.feature }} -- -max_total_time=16
+      - run: cargo fuzz run capi --no-default-features --features ${{ matrix.feature }},moxcms/any_to_any -- -max_total_time=16
 
   fuzz_reader:
     name: Fuzzing Reader
