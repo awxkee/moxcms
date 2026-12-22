@@ -1,0 +1,18 @@
+[package]
+name = "moxcms-capi"
+version = "0.9.4"
+edition = "2024"
+description = "C API for moxcms"
+
+[lib]
+name = "moxcms"
+crate-type = ["cdylib"]
+
+[dependencies]
+moxcms = { path = "..", features = ["any_to_any", "options"] }
+
+[features]
+# Required by cargo-c, which builds this crate.
+capi = []
+
+[workspace]
