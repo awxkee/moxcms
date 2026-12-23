@@ -189,11 +189,9 @@ pub extern "C" fn moxcms_profile_new(
     size: usize,
     error: MoxcmsErrorOut,
 ) -> Option<Box<ColorProfile>> {
-    guard(error, || {
-        let data = unsafe { ptr::slice_from_raw_parts(data.cast(), size).as_ref() };
-        let data = data.ok_or(CmsError::InvalidProfile)?;
-        ColorProfile::new_from_slice(data).map(Box::new)
-    })
+    let data = ptr::slice_from_raw_parts(data.cast(), size);
+    let data = unsafe { data.as_ref().unwrap() };
+    guard(error, || ColorProfile::new_from_slice(data).map(Box::new))
 }
 
 #[unsafe(no_mangle)]
@@ -322,17 +320,20 @@ fn erase<T: Copy + Default + 'static>(
     from: Layout,
     to: Layout,
 ) -> Transform {
+    let max_pixels = isize::MAX as usize / (from.channels().max(to.channels()) * size_of::<T>());
     Box::new(move |src, dst, n_pixels, error| {
         let (src, dst) = (src.cast::<T>(), dst.cast::<T>());
         assert!(!src.is_null() && src.is_aligned());
         assert!(!dst.is_null() && dst.is_aligned());
+        assert!(n_pixels <= max_pixels);
         let src = unsafe { slice::from_raw_parts(src, n_pixels * from.channels()) };
         let dst = unsafe { slice::from_raw_parts_mut(dst, n_pixels * to.channels()) };
         guard(error, || executor.transform(src, dst)).is_some()
     })
 }
 
-/// Thread-safe. Aborts if src or dst is NULL or not aligned for the format. They must not overlap.
+/// Thread-safe. Aborts if src or dst is NULL or not aligned for the format. Both must be initialized,
+/// and they must not overlap.
 #[unsafe(no_mangle)]
 pub extern "C" fn moxcms_transform_run(
     transform: Option<&Transform>,
