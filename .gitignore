@@ -2,6 +2,7 @@
 Cargo.lock
 .idea
 app/target
+capi/target
 flamegraph.svg
 perf.data
 profile.json.gz

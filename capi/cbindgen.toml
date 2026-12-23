@@ -1,0 +1,25 @@
+language = "C"
+include_guard = "MOXCMS_H"
+after_includes = "\ntypedef struct MoxcmsProfile MoxcmsProfile;"
+cpp_compat = true
+usize_is_size_t = true
+style = "type"
+
+[parse]
+parse_deps = true
+include = ["moxcms"]
+
+[export]
+# It is repr(C), which would put its fields in the header.
+exclude = ["ColorProfile"]
+
+[export.rename]
+ColorProfile = "MoxcmsProfile"
+RenderingIntent = "MoxcmsIntent"
+Transform = "MoxcmsTransform"
+TransformOptions = "MoxcmsTransformOptions"
+Xyzd = "MoxcmsXyz"
+
+[enum]
+rename_variants = "ScreamingSnakeCase"
+prefix_with_name = true
