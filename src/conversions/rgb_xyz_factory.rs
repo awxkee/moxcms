@@ -208,7 +208,7 @@ impl RgbXyzFactoryOpt<u16> for u16 {
         profile: TransformMatrixShaperOptimized<u16, LINEAR_CAP>,
         transform_options: TransformOptions,
     ) -> Result<Arc<dyn TransformExecutor<u16> + Send + Sync>, CmsError> {
-        if BIT_DEPTH >= 12 && transform_options.prefer_fixed_point {
+        if transform_options.prefer_fixed_point {
             #[cfg(all(target_arch = "aarch64", feature = "neon_shaper_fixed_point_paths"))]
             {
                 if std::arch::is_aarch64_feature_detected!("rdm")
@@ -273,6 +273,20 @@ impl RgbXyzFactoryOpt<u16> for u16 {
         profile: TransformMatrixShaperOptimized<u16, LINEAR_CAP>,
         transform_options: TransformOptions,
     ) -> Result<Arc<dyn InPlaceTransformExecutor<u16> + Send + Sync>, CmsError> {
+        #[cfg(all(
+            target_arch = "aarch64",
+            feature = "in_place",
+            feature = "neon_shaper_fixed_point_paths"
+        ))]
+        if transform_options.prefer_fixed_point
+            && std::arch::is_aarch64_feature_detected!("rdm")
+            && fits_q1_30(&profile.adaptation_matrix)
+        {
+            use crate::conversions::rgbxyz_fixed::make_rgb_xyz_in_place_q1_30_opt;
+            return make_rgb_xyz_in_place_q1_30_opt::<u16, LINEAR_CAP>(
+                layout, profile, GAMMA_LUT, BIT_DEPTH,
+            );
+        }
         if transform_options.prefer_fixed_point && BIT_DEPTH < 16 {
             #[cfg(all(
                 target_arch = "aarch64",
@@ -352,22 +366,6 @@ impl RgbXyzFactoryOpt<f32> for f32 {
                     );
                 }
             }
-            #[cfg(all(
-                any(target_arch = "x86", target_arch = "x86_64"),
-                feature = "sse_shaper_fixed_point_paths"
-            ))]
-            {
-                use crate::conversions::rgbxyz_fixed::make_rgb_xyz_q2_13_transform_sse_41_opt;
-                if std::arch::is_x86_feature_detected!("sse4.1") {
-                    return make_rgb_xyz_q2_13_transform_sse_41_opt::<
-                        f32,
-                        LINEAR_CAP,
-                        FIXED_POINT_SCALE,
-                    >(
-                        src_layout, dst_layout, profile, GAMMA_LUT, BIT_DEPTH
-                    );
-                }
-            }
             #[cfg(all(target_arch = "aarch64", feature = "neon_shaper_fixed_point_paths"))]
             {
                 return if std::arch::is_aarch64_feature_detected!("rdm")
@@ -384,6 +382,8 @@ impl RgbXyzFactoryOpt<f32> for f32 {
                 };
             }
         }
+        // On SSE-only machines keep the float path. The SSE fixed-point tables
+        // use integer bit depths and would need 3 x 16,384 vectors for f32.
         make_rgb_xyz_rgb_transform_opt::<f32, LINEAR_CAP>(
             src_layout, dst_layout, profile, GAMMA_LUT, BIT_DEPTH,
         )

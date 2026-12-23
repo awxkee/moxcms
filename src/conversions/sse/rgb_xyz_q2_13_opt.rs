@@ -27,8 +27,8 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "sse_shaper_fixed_point_paths")]
-use crate::conversions::rgbxyz_fixed::TransformMatrixShaperFpOptVec;
-use crate::conversions::simd::x86::{_mm_load_ss, _mm_storeu_si128};
+use crate::conversions::rgbxyz_fixed::TransformMatrixShaperPremultiplied;
+use crate::conversions::simd::x86::{_mm_load_ss, _mm_loadu_si128, _mm_storeu_si128};
 use crate::conversions::sse::SseAlignedU16;
 use crate::transform::PointeeSizeExpressible;
 use crate::{CmsError, Layout, TransformExecutor};
@@ -55,7 +55,7 @@ pub(crate) struct TransformShaperQ2_13OptSse<
     const DST_LAYOUT: u8,
     const PRECISION: i32,
 > {
-    pub(crate) profile: TransformMatrixShaperFpOptVec<i32, i16, T>,
+    pub(crate) profile: TransformMatrixShaperPremultiplied<T>,
     pub(crate) bit_depth: usize,
     pub(crate) gamma_lut: usize,
 }
@@ -69,14 +69,39 @@ impl<
 where
     u32: AsPrimitive<T>,
 {
+    /// Positions in the gamma table of a pixel, in the even 16-bit lanes:
+    /// the sum of the 3 table entries of its channels, without the fraction.
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    fn positions(&self, px: &[T], cn: Layout) -> SseAlignedU16 {
+        let [t0, t1, t2] = &self.profile.linear;
+        let mask = t0.len() - 1;
+        let r = _mm_loadu_si128(&t0[px[cn.r_i()]._as_usize() & mask]);
+        let g = _mm_loadu_si128(&t1[px[cn.g_i()]._as_usize() & mask]);
+        let b = _mm_loadu_si128(&t2[px[cn.b_i()]._as_usize() & mask]);
+
+        let mut v = _mm_add_epi32(_mm_add_epi32(r, g), b);
+        v = _mm_sra_epi32(v, _mm_cvtsi32_si128(self.profile.precision));
+        v = _mm_max_epi32(v, _mm_setzero_si128());
+        v = _mm_min_epi32(v, _mm_set1_epi32(self.gamma_lut as i32 - 1));
+
+        let mut positions = SseAlignedU16([0; 8]);
+        _mm_storeu_si128(&mut positions.0, v);
+        positions
+    }
+
+    /// The tables are indexed under a mask, their sizes are a power of 2.
+    fn check_tables(&self) {
+        let [t0, t1, t2] = &self.profile.linear;
+        assert!(t0.len().is_power_of_two() && t1.len() == t0.len() && t2.len() == t0.len());
+    }
+
     #[target_feature(enable = "sse4.1")]
     fn transform_impl(&self, src: &[T], dst: &mut [T]) -> Result<(), CmsError> {
         let src_cn = Layout::from(SRC_LAYOUT);
         let dst_cn = Layout::from(DST_LAYOUT);
         let src_channels = src_cn.channels();
         let dst_channels = dst_cn.channels();
-
-        let mut temporary = SseAlignedU16([0; 8]);
 
         if src.len() / src_channels != dst.len() / dst_channels {
             return Err(CmsError::LaneSizeMismatch);
@@ -87,66 +112,25 @@ where
         if !dst.len().is_multiple_of(dst_channels) {
             return Err(CmsError::LaneMultipleOfChannels);
         }
-
-        let t = self.profile.adaptation_matrix.transpose();
+        self.check_tables();
 
         let max_colors = ((1 << self.bit_depth) - 1).as_();
-
-        let m0 = _mm_setr_epi16(
-            t.v[0][0], t.v[1][0], t.v[0][1], t.v[1][1], t.v[0][2], t.v[1][2], 0, 0,
-        );
-        let m2 = _mm_setr_epi16(t.v[2][0], 1, t.v[2][1], 1, t.v[2][2], 1, 0, 0);
-
-        let rnd_val = ((1i32 << (PRECISION - 1)) as i16).to_ne_bytes();
-        let rnd = _mm_set1_epi32(i32::from_ne_bytes([0, 0, rnd_val[0], rnd_val[1]]));
-
-        let v_max_value = _mm_set1_epi32(self.gamma_lut as i32 - 1);
-
-        let lut_lin = &self.profile.linear;
-        assert_lut_min_len!(T, lut_lin.len());
+        let gamma = &self.profile.gamma;
 
         for (src, dst) in src
             .chunks_exact(src_channels)
             .zip(dst.chunks_exact_mut(dst_channels))
         {
-            let rp = &lut_lin[src[src_cn.r_i()]._as_usize()];
-            let gp = &lut_lin[src[src_cn.g_i()]._as_usize()];
-            let bp = &lut_lin[src[src_cn.b_i()]._as_usize()];
-
-            let mut r = _xmm_load_epi32(rp);
-            let mut g = _xmm_load_epi32(gp);
-            let mut b = _xmm_load_epi32(bp);
-            let a = if src_channels == 4 {
-                src[src_cn.a_i()]
-            } else {
-                max_colors
-            };
-
-            r = _mm_shuffle_epi32::<0>(r);
-            g = _mm_shuffle_epi32::<0>(g);
-            b = _mm_shuffle_epi32::<0>(b);
-
-            g = _mm_slli_epi32::<16>(g);
-
-            let zrg0 = _mm_or_si128(r, g);
-            let zbz0 = _mm_or_si128(b, rnd);
-
-            let v0 = _mm_madd_epi16(zrg0, m0);
-            let v1 = _mm_madd_epi16(zbz0, m2);
-
-            let mut v = _mm_add_epi32(v0, v1);
-
-            v = _mm_srai_epi32::<PRECISION>(v);
-            v = _mm_max_epi32(v, _mm_setzero_si128());
-            v = _mm_min_epi32(v, v_max_value);
-
-            _mm_storeu_si128(&mut temporary.0, v);
-
-            dst[dst_cn.r_i()] = self.profile.gamma[temporary.0[0] as usize];
-            dst[dst_cn.g_i()] = self.profile.gamma[temporary.0[2] as usize];
-            dst[dst_cn.b_i()] = self.profile.gamma[temporary.0[4] as usize];
+            let v = self.positions(src, src_cn).0;
+            dst[dst_cn.r_i()] = gamma[v[0] as usize];
+            dst[dst_cn.g_i()] = gamma[v[2] as usize];
+            dst[dst_cn.b_i()] = gamma[v[4] as usize];
             if dst_channels == 4 {
-                dst[dst_cn.a_i()] = a;
+                dst[dst_cn.a_i()] = if src_channels == 4 {
+                    src[src_cn.a_i()]
+                } else {
+                    max_colors
+                };
             }
         }
 
@@ -155,78 +139,27 @@ where
 
     #[cfg(feature = "in_place")]
     #[target_feature(enable = "sse4.1")]
-    unsafe fn transform_in_place_impl(&self, in_out: &mut [T]) -> Result<(), CmsError> {
-        let src_cn = Layout::from(SRC_LAYOUT);
-        let src_channels = src_cn.channels();
-
+    fn transform_in_place_impl(&self, in_out: &mut [T]) -> Result<(), CmsError> {
         assert_eq!(
             SRC_LAYOUT, DST_LAYOUT,
             "This is in-place transform, layout must not diverge"
         );
+        let cn = Layout::from(SRC_LAYOUT);
+        let channels = cn.channels();
 
-        let mut temporary = SseAlignedU16([0; 8]);
-
-        if !in_out.len().is_multiple_of(src_channels) {
+        if !in_out.len().is_multiple_of(channels) {
             return Err(CmsError::LaneMultipleOfChannels);
         }
+        self.check_tables();
 
-        let t = self.profile.adaptation_matrix.transpose();
+        let gamma = &self.profile.gamma;
 
-        let max_colors = ((1 << self.bit_depth) - 1).as_();
-
-        let m0 = _mm_setr_epi16(
-            t.v[0][0], t.v[1][0], t.v[0][1], t.v[1][1], t.v[0][2], t.v[1][2], 0, 0,
-        );
-        let m2 = _mm_setr_epi16(t.v[2][0], 1, t.v[2][1], 1, t.v[2][2], 1, 0, 0);
-
-        let rnd_val = ((1i32 << (PRECISION - 1)) as i16).to_ne_bytes();
-        let rnd = _mm_set1_epi32(i32::from_ne_bytes([0, 0, rnd_val[0], rnd_val[1]]));
-
-        let v_max_value = _mm_set1_epi32(self.gamma_lut as i32 - 1);
-
-        let lut_lin = &self.profile.linear;
-        assert_lut_min_len!(T, lut_lin.len());
-
-        for dst in in_out.chunks_exact_mut(src_channels) {
-            let rp = &lut_lin[dst[src_cn.r_i()]._as_usize()];
-            let gp = &lut_lin[dst[src_cn.g_i()]._as_usize()];
-            let bp = &lut_lin[dst[src_cn.b_i()]._as_usize()];
-
-            let mut r = _xmm_load_epi32(rp);
-            let mut g = _xmm_load_epi32(gp);
-            let mut b = _xmm_load_epi32(bp);
-            let a = if src_channels == 4 {
-                dst[src_cn.a_i()]
-            } else {
-                max_colors
-            };
-
-            r = _mm_shuffle_epi32::<0>(r);
-            g = _mm_shuffle_epi32::<0>(g);
-            b = _mm_shuffle_epi32::<0>(b);
-
-            g = _mm_slli_epi32::<16>(g);
-
-            let zrg0 = _mm_or_si128(r, g);
-            let zbz0 = _mm_or_si128(b, rnd);
-
-            let v0 = _mm_madd_epi16(zrg0, m0);
-            let v1 = _mm_madd_epi16(zbz0, m2);
-
-            let mut v = _mm_add_epi32(v0, v1);
-
-            v = _mm_srai_epi32::<PRECISION>(v);
-            v = _mm_max_epi32(v, _mm_setzero_si128());
-            v = _mm_min_epi32(v, v_max_value);
-
-            _mm_storeu_si128(&mut temporary.0, v);
-
-            dst[src_cn.r_i()] = self.profile.gamma[temporary.0[0] as usize];
-            dst[src_cn.g_i()] = self.profile.gamma[temporary.0[2] as usize];
-            dst[src_cn.b_i()] = self.profile.gamma[temporary.0[4] as usize];
-            if src_channels == 4 {
-                dst[src_cn.a_i()] = a;
-            }
+        // Alpha stays as it is.
+        for px in in_out.chunks_exact_mut(channels) {
+            let v = self.positions(px, cn).0;
+            px[cn.r_i()] = gamma[v[0] as usize];
+            px[cn.g_i()] = gamma[v[2] as usize];
+            px[cn.b_i()] = gamma[v[4] as usize];
         }
 
         Ok(())

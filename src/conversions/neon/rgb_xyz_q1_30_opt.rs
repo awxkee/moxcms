@@ -27,7 +27,7 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![cfg(feature = "neon_shaper_fixed_point_paths")]
-use crate::conversions::neon::{split_by_twos, split_by_twos_mut};
+use crate::conversions::rgbxyz::Q1_30_FRACTION;
 use crate::conversions::rgbxyz_fixed::TransformMatrixShaperFpOptVec;
 use crate::conversions::simd::aarch64::{vld1q_dup_s32, vld1q_s32};
 use crate::transform::PointeeSizeExpressible;
@@ -35,9 +35,10 @@ use crate::{CmsError, Layout, TransformExecutor};
 use num_traits::AsPrimitive;
 use std::arch::aarch64::*;
 
+const GROUP: usize = 4;
+
 pub(crate) struct TransformShaperQ1_30NeonOpt<T: Copy, const SRC_LAYOUT: u8, const DST_LAYOUT: u8> {
     pub(crate) profile: TransformMatrixShaperFpOptVec<i32, i32, T>,
-    pub(crate) gamma_lut: usize,
     pub(crate) bit_depth: usize,
 }
 
@@ -49,203 +50,119 @@ impl<
 where
     u32: AsPrimitive<T>,
 {
+    // Evaluate the same three products in RGB order. Keep each pixel's
+    // positions together when moving them from NEON to the gamma lookups.
+    #[inline]
+    #[target_feature(enable = "rdm")]
+    fn converter(&self) -> impl Fn(&[T]) -> [T; 4] + '_ {
+        let src = Layout::from(SRC_LAYOUT);
+        let dst = Layout::from(DST_LAYOUT);
+        let opaque: T = ((1 << self.bit_depth) - 1).as_();
+        let linear = &self.profile.linear;
+        assert_lut_min_len!(T, linear.len());
+        let gamma = &self.profile.gamma;
+        let t = self.profile.adaptation_matrix.transpose();
+        let [m0, m1, m2] = t.v.map(|[x, y, z]| vld1q_s32(&[x, y, z, 0]));
+
+        move |px| {
+            let r = vld1q_dup_s32(&linear[px[src.r_i()]._as_usize()]);
+            let g = vld1q_dup_s32(&linear[px[src.g_i()]._as_usize()]);
+            let b = vld1q_dup_s32(&linear[px[src.b_i()]._as_usize()]);
+            let v = vqrdmlahq_s32(vqrdmlahq_s32(vqrdmulhq_s32(r, m0), g, m1), b, m2);
+            let idx = vqrshrun_n_s32::<{ Q1_30_FRACTION as i32 }>(v);
+            #[cfg(target_endian = "little")]
+            let [i, j, k] = {
+                let word = vget_lane_u64::<0>(vreinterpret_u64_u16(idx));
+                [word as u16, (word >> 16) as u16, (word >> 32) as u16]
+            };
+            #[cfg(target_endian = "big")]
+            let [i, j, k] = [
+                vget_lane_u16::<0>(idx),
+                vget_lane_u16::<1>(idx),
+                vget_lane_u16::<2>(idx),
+            ];
+            let a = if src.channels() == 4 && dst.channels() == 4 {
+                px[src.a_i()]
+            } else {
+                opaque
+            };
+            [gamma[i as usize], gamma[j as usize], gamma[k as usize], a]
+        }
+    }
+
+    #[inline(always)]
+    fn store(dst: &mut [T], colors: [[T; 4]; GROUP]) {
+        let channels = Layout::from(DST_LAYOUT).channels();
+        if T::IS_U16 && channels == 3 {
+            // Write whole words. The next pixel replaces the spare lane,
+            // so only the last pixel needs a three-channel store.
+            for (k, px) in colors[..GROUP - 1].iter().enumerate() {
+                dst[3 * k..3 * k + 4].copy_from_slice(px);
+            }
+            dst[3 * (GROUP - 1)..].copy_from_slice(&colors[GROUP - 1][..3]);
+        } else {
+            for (out, px) in dst.chunks_exact_mut(channels).zip(colors) {
+                out.copy_from_slice(&px[..channels]);
+            }
+        }
+    }
+
     #[target_feature(enable = "rdm")]
     fn transform_impl(&self, src: &[T], dst: &mut [T]) -> Result<(), CmsError> {
-        let src_cn = Layout::from(SRC_LAYOUT);
-        let dst_cn = Layout::from(DST_LAYOUT);
-        let src_channels = src_cn.channels();
-        let dst_channels = dst_cn.channels();
-
+        let src_channels = Layout::from(SRC_LAYOUT).channels();
+        let dst_channels = Layout::from(DST_LAYOUT).channels();
         if src.len() / src_channels != dst.len() / dst_channels {
             return Err(CmsError::LaneSizeMismatch);
         }
-        if !src.len().is_multiple_of(src_channels) {
-            return Err(CmsError::LaneMultipleOfChannels);
-        }
-        if !dst.len().is_multiple_of(dst_channels) {
+        if !src.len().is_multiple_of(src_channels) || !dst.len().is_multiple_of(dst_channels) {
             return Err(CmsError::LaneMultipleOfChannels);
         }
 
-        let t = self.profile.adaptation_matrix.transpose();
-        let max_colors: T = ((1 << self.bit_depth) - 1).as_();
-
-        let (src_chunks, src_remainder) = split_by_twos(src, src_channels);
-        let (dst_chunks, dst_remainder) = split_by_twos_mut(dst, dst_channels);
-
-        assert_lut_min_len!(T, self.profile.linear.len());
-
-        let m0 = vld1q_s32(&[t.v[0][0], t.v[0][1], t.v[0][2], 0]);
-        let m1 = vld1q_s32(&[t.v[1][0], t.v[1][1], t.v[1][2], 0]);
-        let m2 = vld1q_s32(&[t.v[2][0], t.v[2][1], t.v[2][2], 0]);
-
-        let lin_lut = &self.profile.linear;
-
-        let v_max_value = vdup_n_u16((self.gamma_lut - 1) as u16);
-
-        if !src_chunks.is_empty() {
-            let (src0, src1) = src_chunks.split_at(src_chunks.len() / 2);
-            let (dst0, dst1) = dst_chunks.split_at_mut(dst_chunks.len() / 2);
-            let src_iter0 = src0.chunks_exact(src_channels * 2);
-            let src_iter1 = src1.chunks_exact(src_channels * 2);
-
-            let (mut r0, mut g0, mut b0, mut a0);
-            let (mut r1, mut g1, mut b1, mut a1);
-            let (mut r2, mut g2, mut b2, mut a2);
-            let (mut r3, mut g3, mut b3, mut a3);
-
-            for (((src0, src1), dst0), dst1) in src_iter0
-                .zip(src_iter1)
-                .zip(dst0.chunks_exact_mut(dst_channels * 2))
-                .zip(dst1.chunks_exact_mut(dst_channels * 2))
-            {
-                let r0p = &lin_lut[src0[src_cn.r_i()]._as_usize()];
-                let g0p = &lin_lut[src0[src_cn.g_i()]._as_usize()];
-                let b0p = &lin_lut[src0[src_cn.b_i()]._as_usize()];
-
-                let r1p = &lin_lut[src0[src_cn.r_i() + src_channels]._as_usize()];
-                let g1p = &lin_lut[src0[src_cn.g_i() + src_channels]._as_usize()];
-                let b1p = &lin_lut[src0[src_cn.b_i() + src_channels]._as_usize()];
-
-                let r2p = &lin_lut[src1[src_cn.r_i()]._as_usize()];
-                let g2p = &lin_lut[src1[src_cn.g_i()]._as_usize()];
-                let b2p = &lin_lut[src1[src_cn.b_i()]._as_usize()];
-
-                let r3p = &lin_lut[src1[src_cn.r_i() + src_channels]._as_usize()];
-                let g3p = &lin_lut[src1[src_cn.g_i() + src_channels]._as_usize()];
-                let b3p = &lin_lut[src1[src_cn.b_i() + src_channels]._as_usize()];
-
-                r0 = vld1q_dup_s32(r0p);
-                g0 = vld1q_dup_s32(g0p);
-                b0 = vld1q_dup_s32(b0p);
-
-                r1 = vld1q_dup_s32(r1p);
-                g1 = vld1q_dup_s32(g1p);
-                b1 = vld1q_dup_s32(b1p);
-
-                r2 = vld1q_dup_s32(r2p);
-                g2 = vld1q_dup_s32(g2p);
-                b2 = vld1q_dup_s32(b2p);
-
-                r3 = vld1q_dup_s32(r3p);
-                g3 = vld1q_dup_s32(g3p);
-                b3 = vld1q_dup_s32(b3p);
-
-                a0 = if src_channels == 4 {
-                    src0[src_cn.a_i()]
-                } else {
-                    max_colors
-                };
-
-                a1 = if src_channels == 4 {
-                    src0[src_cn.a_i() + src_channels]
-                } else {
-                    max_colors
-                };
-
-                a2 = if src_channels == 4 {
-                    src1[src_cn.a_i()]
-                } else {
-                    max_colors
-                };
-
-                a3 = if src_channels == 4 {
-                    src1[src_cn.a_i() + src_channels]
-                } else {
-                    max_colors
-                };
-
-                let v0_0 = vqrdmulhq_s32(r0, m0);
-                let v0_1 = vqrdmulhq_s32(r1, m0);
-                let v0_2 = vqrdmulhq_s32(r2, m0);
-                let v0_3 = vqrdmulhq_s32(r3, m0);
-
-                let v1_0 = vqrdmlahq_s32(v0_0, g0, m1);
-                let v1_1 = vqrdmlahq_s32(v0_1, g1, m1);
-                let v1_2 = vqrdmlahq_s32(v0_2, g2, m1);
-                let v1_3 = vqrdmlahq_s32(v0_3, g3, m1);
-
-                let vr0 = vqrdmlahq_s32(v1_0, b0, m2);
-                let vr1 = vqrdmlahq_s32(v1_1, b1, m2);
-                let vr2 = vqrdmlahq_s32(v1_2, b2, m2);
-                let vr3 = vqrdmlahq_s32(v1_3, b3, m2);
-
-                let mut vr0 = vqmovun_s32(vr0);
-                let mut vr1 = vqmovun_s32(vr1);
-                let mut vr2 = vqmovun_s32(vr2);
-                let mut vr3 = vqmovun_s32(vr3);
-
-                vr0 = vmin_u16(vr0, v_max_value);
-                vr1 = vmin_u16(vr1, v_max_value);
-                vr2 = vmin_u16(vr2, v_max_value);
-                vr3 = vmin_u16(vr3, v_max_value);
-
-                dst0[dst_cn.r_i()] = self.profile.gamma[vget_lane_u16::<0>(vr0) as usize];
-                dst0[dst_cn.g_i()] = self.profile.gamma[vget_lane_u16::<1>(vr0) as usize];
-                dst0[dst_cn.b_i()] = self.profile.gamma[vget_lane_u16::<2>(vr0) as usize];
-                if dst_channels == 4 {
-                    dst0[dst_cn.a_i()] = a0;
-                }
-
-                dst0[dst_cn.r_i() + dst_channels] =
-                    self.profile.gamma[vget_lane_u16::<0>(vr1) as usize];
-                dst0[dst_cn.g_i() + dst_channels] =
-                    self.profile.gamma[vget_lane_u16::<1>(vr1) as usize];
-                dst0[dst_cn.b_i() + dst_channels] =
-                    self.profile.gamma[vget_lane_u16::<2>(vr1) as usize];
-                if dst_channels == 4 {
-                    dst0[dst_cn.a_i() + dst_channels] = a1;
-                }
-
-                dst1[dst_cn.r_i()] = self.profile.gamma[vget_lane_u16::<0>(vr2) as usize];
-                dst1[dst_cn.g_i()] = self.profile.gamma[vget_lane_u16::<1>(vr2) as usize];
-                dst1[dst_cn.b_i()] = self.profile.gamma[vget_lane_u16::<2>(vr2) as usize];
-                if dst_channels == 4 {
-                    dst1[dst_cn.a_i()] = a2;
-                }
-
-                dst1[dst_cn.r_i() + dst_channels] =
-                    self.profile.gamma[vget_lane_u16::<0>(vr3) as usize];
-                dst1[dst_cn.g_i() + dst_channels] =
-                    self.profile.gamma[vget_lane_u16::<1>(vr3) as usize];
-                dst1[dst_cn.b_i() + dst_channels] =
-                    self.profile.gamma[vget_lane_u16::<2>(vr3) as usize];
-                if dst_channels == 4 {
-                    dst1[dst_cn.a_i() + dst_channels] = a3;
-                }
+        let convert = self.converter();
+        let mut input = src.chunks_exact(src_channels * GROUP);
+        let mut output = dst.chunks_exact_mut(dst_channels * GROUP);
+        for (src, dst) in (&mut input).zip(&mut output) {
+            let mut colors = [[T::default(); 4]; GROUP];
+            for (out, px) in colors.iter_mut().zip(src.chunks_exact(src_channels)) {
+                *out = convert(px);
             }
+            Self::store(dst, colors);
         }
-
-        for (src, dst) in src_remainder
+        for (px, out) in input
+            .remainder()
             .chunks_exact(src_channels)
-            .zip(dst_remainder.chunks_exact_mut(dst_channels))
+            .zip(output.into_remainder().chunks_exact_mut(dst_channels))
         {
-            let rp = &lin_lut[src[src_cn.r_i()]._as_usize()];
-            let gp = &lin_lut[src[src_cn.g_i()]._as_usize()];
-            let bp = &lin_lut[src[src_cn.b_i()]._as_usize()];
-            let r = vld1q_dup_s32(rp);
-            let g = vld1q_dup_s32(gp);
-            let b = vld1q_dup_s32(bp);
-            let a = if src_channels == 4 {
-                src[src_cn.a_i()]
-            } else {
-                max_colors
-            };
+            out.copy_from_slice(&convert(px)[..dst_channels]);
+        }
+        Ok(())
+    }
 
-            let v0 = vqrdmulhq_s32(r, m0);
-            let v1 = vqrdmlahq_s32(v0, g, m1);
-            let v = vqrdmlahq_s32(v1, b, m2);
-
-            let mut vr0 = vqmovun_s32(v);
-            vr0 = vmin_u16(vr0, v_max_value);
-
-            dst[dst_cn.r_i()] = self.profile.gamma[vget_lane_u16::<0>(vr0) as usize];
-            dst[dst_cn.g_i()] = self.profile.gamma[vget_lane_u16::<1>(vr0) as usize];
-            dst[dst_cn.b_i()] = self.profile.gamma[vget_lane_u16::<2>(vr0) as usize];
-            if dst_channels == 4 {
-                dst[dst_cn.a_i()] = a;
-            }
+    #[cfg(feature = "in_place")]
+    #[target_feature(enable = "rdm")]
+    fn transform_in_place_impl(&self, in_out: &mut [T]) -> Result<(), CmsError> {
+        assert_eq!(
+            SRC_LAYOUT, DST_LAYOUT,
+            "This is in-place transform, layout must not diverge"
+        );
+        let channels = Layout::from(SRC_LAYOUT).channels();
+        if !in_out.len().is_multiple_of(channels) {
+            return Err(CmsError::LaneMultipleOfChannels);
         }
 
+        let convert = self.converter();
+        let mut groups = in_out.chunks_exact_mut(channels * GROUP);
+        for group in &mut groups {
+            // Read every input, including alpha, before storing the group.
+            let mut colors = [[T::default(); 4]; GROUP];
+            for (out, px) in colors.iter_mut().zip(group.chunks_exact(channels)) {
+                *out = convert(px);
+            }
+            Self::store(group, colors);
+        }
+        for px in groups.into_remainder().chunks_exact_mut(channels) {
+            px.copy_from_slice(&convert(px)[..channels]);
+        }
         Ok(())
     }
 }
@@ -260,5 +177,110 @@ where
 {
     fn transform(&self, src: &[T], dst: &mut [T]) -> Result<(), CmsError> {
         unsafe { self.transform_impl(src, dst) }
+    }
+}
+
+#[cfg(feature = "in_place")]
+use crate::InPlaceTransformExecutor;
+
+#[cfg(feature = "in_place")]
+impl<
+    T: Copy + PointeeSizeExpressible + 'static + Default,
+    const SRC_LAYOUT: u8,
+    const DST_LAYOUT: u8,
+> InPlaceTransformExecutor<T> for TransformShaperQ1_30NeonOpt<T, SRC_LAYOUT, DST_LAYOUT>
+where
+    u32: AsPrimitive<T>,
+{
+    fn transform(&self, in_out: &mut [T]) -> Result<(), CmsError> {
+        unsafe { self.transform_in_place_impl(in_out) }
+    }
+}
+
+#[test]
+fn q1_30_matches_rounded_scalar() {
+    use crate::conversions::rgbxyz::TransformMatrixShaperOptimized;
+    use crate::helpers::boxed_array;
+
+    if !std::arch::is_aarch64_feature_detected!("rdm") {
+        return;
+    }
+
+    fn check<const SRC: u8, const DST: u8>(bits: usize, size: usize) {
+        let max = ((1u32 << bits) - 1) as u16;
+        let mut linear = boxed_array::<f32, 65536>(0.);
+        for (i, v) in linear[..=max as usize].iter_mut().enumerate() {
+            *v = i as f32 / max as f32;
+        }
+        // Expose every position, including the last one used for upper clipping.
+        let mut gamma = boxed_array::<u16, 65536>(0);
+        for (i, v) in gamma[..size].iter_mut().enumerate() {
+            *v = i as u16;
+        }
+        let profile = TransformMatrixShaperOptimized {
+            linear,
+            gamma,
+            adaptation_matrix: crate::Matrix3f {
+                v: [[1.5, -0.3, -0.2], [-0.1, 1.25, -0.15], [-0.2, -0.1, 1.3]],
+            },
+        }
+        .into_q1_30_n::<i32, 30>(size);
+
+        let mut input = Vec::new();
+        let mut expected = Vec::new();
+        for px in [
+            [max, 0, 0, 0],
+            [0, max, 0, 1],
+            [0, 0, max, 2],
+            [173, 81, 208, max],
+            // These cross a gamma index boundary if a product loses rounding
+            // at 10, 12 and 16 bits respectively.
+            [35, 125, 251, 3],
+            [41, 143, 287, 4],
+            [0, 1, 2, 5],
+            [max, max, max, 6],
+            [max, 0, max, 13],
+            [max / 5, max / 3, max / 2, 127],
+            [1, 3, 2, max - 1],
+        ] {
+            input.extend_from_slice(&px[..Layout::from(SRC).channels()]);
+            for row in profile.adaptation_matrix.v {
+                // Round each signed RDM product, then round the sum to a gamma index.
+                let mut sum = 0i64;
+                for (c, v) in row.into_iter().zip(px) {
+                    let product = c as i64 * profile.linear[v as usize] as i64;
+                    sum += (product + (1 << 30)) >> 31;
+                }
+                expected.push(((sum + 128) >> 8).clamp(0, size as i64 - 1) as u16);
+            }
+            if Layout::from(DST).has_alpha() {
+                expected.push(if Layout::from(SRC).has_alpha() {
+                    px[3]
+                } else {
+                    max
+                });
+            }
+        }
+        let t = TransformShaperQ1_30NeonOpt::<u16, SRC, DST> {
+            profile,
+            bit_depth: bits,
+        };
+        let mut output = vec![0; expected.len()];
+        TransformExecutor::transform(&t, &input, &mut output).unwrap();
+        assert_eq!(output, expected, "{bits} bits, {SRC} -> {DST}");
+        #[cfg(feature = "in_place")]
+        if SRC == DST {
+            InPlaceTransformExecutor::transform(&t, &mut input).unwrap();
+            assert_eq!(input, expected, "{bits} bits, {SRC} in place");
+        }
+    }
+
+    const RGB: u8 = Layout::Rgb as u8;
+    const RGBA: u8 = Layout::Rgba as u8;
+    for (bits, size) in [(10, 8192), (12, 16384), (16, 65536)] {
+        check::<RGB, RGB>(bits, size);
+        check::<RGB, RGBA>(bits, size);
+        check::<RGBA, RGB>(bits, size);
+        check::<RGBA, RGBA>(bits, size);
     }
 }

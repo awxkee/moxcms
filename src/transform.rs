@@ -1232,6 +1232,26 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn matrix_shaper_f32_preserves_gray_ramp() {
+        // The bit depth parameter for f32 is 1, but the linear table is indexed
+        // by a 14-bit normalized sample. Masking the index to one bit loses white.
+        let transform = ColorProfile::new_display_p3()
+            .create_transform_f32(
+                Layout::Rgb,
+                &ColorProfile::new_srgb(),
+                Layout::Rgb,
+                TransformOptions::default(),
+            )
+            .unwrap();
+        let src = [0., 0.25, 0.5, 0.75, 1.].map(|v| [v; 3]);
+        let mut dst = [0.; 15];
+        transform.transform(src.as_flattened(), &mut dst).unwrap();
+        for (&v, out) in src.as_flattened().iter().zip(dst) {
+            assert!((out - v).abs() < 0.001, "{v} became {out}");
+        }
+    }
+
+    #[test]
     fn test_transform_rgb8() {
         let mut srgb_profile = ColorProfile::new_srgb();
         let bt2020_profile = ColorProfile::new_bt2020();
@@ -3240,6 +3260,88 @@ mod tests {
                 .transform(&src_rgba, &mut from_rgba)
                 .unwrap();
             assert_eq!(from_rgba, from_rgb, "{name}: Rgba -> 5-ink");
+        }
+    }
+
+    /// The fixed point kernels of 10 and 12 bits sum the matrix terms with
+    /// fraction bits and round once: they follow the float path closely,
+    /// neutral colors included, and in place gives the same.
+    #[cfg(any(
+        all(target_arch = "aarch64", feature = "neon_shaper_fixed_point_paths"),
+        all(
+            target_arch = "x86_64",
+            any(
+                feature = "avx_shaper_fixed_point_paths",
+                feature = "sse_shaper_fixed_point_paths"
+            )
+        )
+    ))]
+    #[test]
+    fn test_fixed_point_high_bit_depth_follows_float() {
+        let (src, dst) = (ColorProfile::new_display_p3(), ColorProfile::new_srgb());
+        for bits in [10usize, 12] {
+            let max = (1u16 << bits) - 1;
+            let mut colors: Vec<u16> = (0..=max).flat_map(|v| [v, v, v]).collect();
+            let neutrals = colors.len();
+            let steps = (0..=max).step_by(53);
+            for r in steps.clone() {
+                for g in steps.clone() {
+                    colors.extend(steps.clone().flat_map(|b| [r, g, b]));
+                }
+            }
+            let convert = |prefer_fixed_point: bool| {
+                let options = TransformOptions {
+                    prefer_fixed_point,
+                    ..Default::default()
+                };
+                let (from, to) = (Layout::Rgb, Layout::Rgb);
+                let transform = if bits == 10 {
+                    src.create_transform_10bit(from, &dst, to, options)
+                } else {
+                    src.create_transform_12bit(from, &dst, to, options)
+                };
+                let mut out = vec![0u16; colors.len()];
+                transform.unwrap().transform(&colors, &mut out).unwrap();
+                out
+            };
+            let (fixed, float) = (convert(true), convert(false));
+            #[cfg(feature = "in_place")]
+            {
+                let options = TransformOptions {
+                    prefer_fixed_point: true,
+                    ..Default::default()
+                };
+                let transform = if bits == 10 {
+                    src.create_in_place_transform_10bit(Layout::Rgb, &dst, options)
+                } else {
+                    src.create_in_place_transform_12bit(Layout::Rgb, &dst, options)
+                };
+                let mut in_place = colors.clone();
+                transform.unwrap().transform(&mut in_place).unwrap();
+                assert!(in_place == fixed, "{bits} bits: in place differs");
+            }
+            let mut off = 0usize;
+            for (i, (a, b)) in fixed.iter().zip(float.iter()).enumerate() {
+                let diff = a.abs_diff(*b);
+                assert!(diff <= 4, "{bits} bits, value {i}: {a} against {b}");
+                off += (diff != 0) as usize;
+            }
+            // Every 50th value at most: a kernel that rounds the terms one
+            // by one is off for every 5th.
+            assert!(off * 50 < fixed.len(), "{bits} bits: {off} values are off");
+            // Neutral colors stay neutral, but for a rare one that a rounding
+            // of a single term moves: one of 100 at most.
+            let moved = fixed[..neutrals]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(float.as_chunks::<3>().0)
+                .filter(|(a, b)| b[0] == b[1] && b[1] == b[2] && (a[0] != a[1] || a[1] != a[2]))
+                .count();
+            assert!(
+                moved * 300 < neutrals,
+                "{bits} bits: {moved} neutral colors moved"
+            );
         }
     }
 }

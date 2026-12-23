@@ -47,9 +47,9 @@ impl<T: Clone, const BUCKET: usize> TransformMatrixShaper<T, BUCKET> {
     #[allow(dead_code)]
     fn convert_to_v(self) -> TransformMatrixShaperV<T> {
         TransformMatrixShaperV {
-            r_linear: self.r_linear.iter().copied().collect(),
-            g_linear: self.g_linear.iter().copied().collect(),
-            b_linear: self.b_linear.iter().copied().collect(),
+            r_linear: <[f32]>::into_vec(self.r_linear),
+            g_linear: <[f32]>::into_vec(self.g_linear),
+            b_linear: <[f32]>::into_vec(self.b_linear),
             r_gamma: self.r_gamma,
             g_gamma: self.g_gamma,
             b_gamma: self.b_gamma,
@@ -81,7 +81,7 @@ pub(crate) struct TransformMatrixShaperOptimized<T: Clone, const BUCKET: usize> 
 impl<T: Clone, const BUCKET: usize> TransformMatrixShaperOptimized<T, BUCKET> {
     fn convert_to_v(self) -> TransformMatrixShaperOptimizedV<T> {
         TransformMatrixShaperOptimizedV {
-            linear: self.linear.iter().copied().collect::<Vec<_>>(),
+            linear: <[f32]>::into_vec(self.linear),
             gamma: self.gamma,
             adaptation_matrix: self.adaptation_matrix,
         }
@@ -95,6 +95,26 @@ pub(crate) struct TransformMatrixShaperOptimizedV<T: Clone> {
     pub(crate) linear: Vec<f32>,
     pub(crate) gamma: Box<[T; 65536]>,
     pub(crate) adaptation_matrix: Matrix3f,
+}
+
+/// Bits of fraction that a position in the gamma table has in the Q1.30 kernel.
+#[cfg(all(target_arch = "aarch64", feature = "neon_shaper_fixed_point_paths"))]
+pub(crate) const Q1_30_FRACTION: u32 = 8;
+
+/// The matrix with `precision` bits of fraction. Coefficients are rounded, and
+/// the largest one of a row takes the rounding error of the row: the row sums up
+/// to what its sum rounds to, so neutral colors stay neutral.
+fn fixed_point_matrix(matrix: Matrix3f, precision: i32) -> Matrix3<i16> {
+    let scale = (1i32 << precision) as f32;
+    let mut fixed = Matrix3::<i16> { v: [[0i16; 3]; 3] };
+    for (dst, row) in fixed.v.iter_mut().zip(matrix.v.iter()) {
+        let mut q = row.map(|c| (c * scale).round() as i32);
+        let sum = (row.iter().sum::<f32>() * scale).round() as i32;
+        let largest = (0..3).max_by_key(|&i| q[i].abs()).unwrap_or(0);
+        q[largest] += sum - q.iter().sum::<i32>();
+        *dst = q.map(|c| c.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+    }
+    fixed
 }
 
 impl<T: Clone + PointeeSizeExpressible, const BUCKET: usize> TransformMatrixShaper<T, BUCKET> {
@@ -130,14 +150,7 @@ impl<T: Clone + PointeeSizeExpressible, const BUCKET: usize> TransformMatrixShap
             .iter()
             .map(|&x| (x * linear_scale).round().as_())
             .collect::<Vec<_>>();
-        let scale: f32 = (1i32 << PRECISION) as f32;
-        let source_matrix = self.adaptation_matrix;
-        let mut dst_matrix = Matrix3::<i16> { v: [[0i16; 3]; 3] };
-        for i in 0..3 {
-            for j in 0..3 {
-                dst_matrix.v[i][j] = (source_matrix.v[i][j] * scale) as i16;
-            }
-        }
+        let dst_matrix = fixed_point_matrix(self.adaptation_matrix, PRECISION);
         TransformMatrixShaperFp {
             r_linear: new_box_r,
             g_linear: new_box_g,
@@ -177,16 +190,7 @@ impl<T: Clone + PointeeSizeExpressible, const BUCKET: usize>
         for (dst, src) in new_box_linear.iter_mut().zip(self.linear.iter()) {
             *dst = (*src * linear_scale).round().as_();
         }
-        let scale: f32 = (1i32 << PRECISION) as f32;
-        let source_matrix = self.adaptation_matrix;
-        let mut dst_matrix = Matrix3::<i16> {
-            v: [[i16::default(); 3]; 3],
-        };
-        for i in 0..3 {
-            for j in 0..3 {
-                dst_matrix.v[i][j] = (source_matrix.v[i][j] * scale) as i16;
-            }
-        }
+        let dst_matrix = fixed_point_matrix(self.adaptation_matrix, PRECISION);
         TransformMatrixShaperFixedPointOpt {
             linear: new_box_linear,
             gamma: self.gamma.clone(),
@@ -215,16 +219,7 @@ impl<T: Clone + PointeeSizeExpressible, const BUCKET: usize>
             .iter()
             .map(|&x| (x * linear_scale).round().as_())
             .collect::<Vec<R>>();
-        let scale: f32 = (1i32 << PRECISION) as f32;
-        let source_matrix = self.adaptation_matrix;
-        let mut dst_matrix = Matrix3::<i16> {
-            v: [[i16::default(); 3]; 3],
-        };
-        for i in 0..3 {
-            for j in 0..3 {
-                dst_matrix.v[i][j] = (source_matrix.v[i][j] * scale) as i16;
-            }
-        }
+        let dst_matrix = fixed_point_matrix(self.adaptation_matrix, PRECISION);
         TransformMatrixShaperFpOptVec {
             linear: new_box_linear,
             gamma: self.gamma.clone(),
@@ -232,36 +227,142 @@ impl<T: Clone + PointeeSizeExpressible, const BUCKET: usize>
         }
     }
 
-    #[cfg(all(target_arch = "aarch64", feature = "neon_shaper_fixed_point_paths"))]
-    pub(crate) fn to_q1_30_n<R: Copy + 'static + Default, const PRECISION: i32>(
-        &self,
+    /// Tables for the kernels that multiply with `madd`, see
+    /// [TransformMatrixShaperSplit]. The matrix has at least `PRECISION` bits
+    /// of fraction, and as many more as its coefficients leave room for.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[allow(dead_code)]
+    pub(crate) fn into_q2_13_split<const PRECISION: i32>(
+        self,
+        gamma_lut: usize,
+        _bit_depth: usize,
+    ) -> TransformMatrixShaperSplit<T> {
+        let positions = gamma_lut.saturating_sub(1).min(i16::MAX as usize) as i32;
+        let unit = 1i32 << SPLIT_FRACTION;
+        let linear = <[f32]>::into_vec(self.linear)
+            .into_iter()
+            .map(|x| {
+                let v = (x as f64 * (positions * unit) as f64).round() as i32;
+                let v = v.clamp(0, positions * unit);
+                (v >> SPLIT_FRACTION) | ((v & (unit - 1)) << 16)
+            })
+            .collect();
+
+        let m = self.adaptation_matrix;
+        let largest = m.v.iter().flatten().fold(0f32, |a, c| a.max(c.abs()));
+        // The widest sum of the products of a row has to fit 32 bits.
+        let widest =
+            m.v.iter()
+                .map(|row| row.iter().map(|c| c.abs() as f64).sum::<f64>())
+                .fold(0f64, f64::max)
+                * positions as f64;
+        let fits = |precision: i32| {
+            let scale = (1i64 << precision) as f64;
+            largest as f64 * scale <= 32766. && widest * scale < (i32::MAX / 2) as f64
+        };
+        let mut precision = PRECISION;
+        while precision < 15 && fits(precision + 1) {
+            precision += 1;
+        }
+
+        // Coefficients with all the bits. The largest one of a row takes
+        // the rounding error of the row, and then what makes the sums of the row
+        // in both tables depend on the sum of the row only: rows of equal sums
+        // give equal channels for equal channels, so neutral colors stay neutral.
+        let scale = (1i64 << (precision as u32 + SPLIT_FRACTION)) as f64;
+        let mut matrix = Matrix3::<i16> { v: [[0i16; 3]; 3] };
+        let mut residual = Matrix3::<i16> { v: [[0i16; 3]; 3] };
+        for (j, row) in m.v.iter().enumerate() {
+            let mut q = row.map(|c| (c as f64 * scale).round() as i32);
+            let sum = (row.iter().map(|&c| c as f64).sum::<f64>() * scale).round() as i32;
+            let largest = (0..3).max_by_key(|&i| q[i].abs()).unwrap_or(0);
+            q[largest] += sum - q.iter().sum::<i32>();
+            let mut top = q.map(|q| (q + unit / 2) >> SPLIT_FRACTION);
+            top[largest] += ((sum + unit / 2) >> SPLIT_FRACTION) - top.iter().sum::<i32>();
+            for c in 0..3 {
+                let limited = top[c].clamp(i16::MIN as i32, i16::MAX as i32);
+                matrix.v[j][c] = limited as i16;
+                let rest = q[c] - limited * unit;
+                residual.v[j][c] = rest.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            }
+        }
+        TransformMatrixShaperSplit {
+            linear,
+            gamma: self.gamma,
+            matrix,
+            residual,
+            precision,
+        }
+    }
+
+    /// Tables with the matrix in them, see [TransformMatrixShaperPremultiplied].
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[allow(dead_code)]
+    pub(crate) fn into_premultiplied<const PRECISION: i32>(
+        self,
         gamma_lut: usize,
         bit_depth: usize,
+    ) -> TransformMatrixShaperPremultiplied<T> {
+        let positions = gamma_lut.saturating_sub(1).min(u16::MAX as usize) as f64;
+        let m = self.adaptation_matrix.v.map(|row| row.map(|c| c as f64));
+        // The widest sum of the products of a row has to fit 32 bits.
+        let widest = m
+            .iter()
+            .map(|row| row.iter().map(|c| c.abs()).sum::<f64>())
+            .fold(0f64, f64::max)
+            * positions;
+        let precision = (0..=16)
+            .rev()
+            .find(|&bits| widest * ((1i64 << bits) as f64) < (i32::MAX / 2) as f64)
+            .unwrap_or(0);
+        let scale = positions * (1i64 << precision) as f64;
+        let rounding = (1i32 << precision) >> 1;
+
+        debug_assert!(T::FINITE, "premultiplied tables require integer samples");
+        let entries = self.linear.len().min(1 << bit_depth);
+        let mut linear = [0; 3].map(|_| vec![[0i32; 4]; entries]);
+        for (x, &value) in self.linear[..entries].iter().enumerate() {
+            let value = (value as f64).clamp(0., 1.) * scale;
+            for (j, row) in m.iter().enumerate() {
+                let mut q = row.map(|c| (value * c).round() as i32);
+                // The largest one of a row takes the rounding error of the row:
+                // the sum depends on the sum of the row only, so rows of equal
+                // sums give equal channels for equal channels, and neutral
+                // colors stay neutral.
+                let sum = (value * row.iter().sum::<f64>()).round() as i32;
+                let largest = (0..3).max_by_key(|&i| q[i].abs()).unwrap_or(0);
+                q[largest] += sum - q.iter().sum::<i32>();
+                q[0] += rounding;
+                for (table, q) in linear.iter_mut().zip(q) {
+                    table[x][j] = q;
+                }
+            }
+        }
+        TransformMatrixShaperPremultiplied {
+            linear,
+            gamma: self.gamma,
+            precision,
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", feature = "neon_shaper_fixed_point_paths"))]
+    pub(crate) fn into_q1_30_n<R: Copy + 'static + Default, const PRECISION: i32>(
+        mut self,
+        gamma_lut: usize,
     ) -> TransformMatrixShaperFpOptVec<R, i32, T>
     where
+        T: Copy,
         f32: AsPrimitive<R>,
         f64: AsPrimitive<R>,
     {
-        // It is important to scale 1 bit more to compensate vqrdmlah Q0.31, because we're going to use Q1.30
-        let table_size = if T::FINITE {
-            (1 << bit_depth) - 1
-        } else {
-            T::NOT_FINITE_LINEAR_TABLE_SIZE - 1
-        };
-        let ext_bp = if T::FINITE {
-            bit_depth as u32 + 1
-        } else {
-            let bp = (T::NOT_FINITE_LINEAR_TABLE_SIZE - 1).count_ones();
-            bp + 1
-        };
-        let linear_scale = {
-            let lut_scale = (gamma_lut - 1) as f64 / table_size as f64;
-            ((1u32 << ext_bp) - 1) as f64 * lut_scale
-        };
-        let new_box_linear = self
-            .linear
-            .iter()
-            .map(|&v| (v as f64 * linear_scale).round().as_())
+        // A product of the kernel is `2 * linear * coefficient >> 32`, and
+        // the coefficient is Q1.30: one more bit makes it a position in the gamma
+        // table, and [Q1_30_FRACTION] more bits are its fraction. The kernel
+        // sums the terms with the fraction and rounds the sum once.
+        let linear_scale = (gamma_lut - 1) as f64 * (1u64 << (Q1_30_FRACTION + 1)) as f64;
+        let new_box_linear = <[f32]>::into_vec(self.linear)
+            .into_iter()
+            .map(|v| (v as f64 * linear_scale).round().as_())
             .collect::<Vec<R>>();
         let scale: f64 = (1i64 << PRECISION) as f64;
         let source_matrix = self.adaptation_matrix;
@@ -270,12 +371,16 @@ impl<T: Clone + PointeeSizeExpressible, const BUCKET: usize>
         };
         for i in 0..3 {
             for j in 0..3 {
-                dst_matrix.v[i][j] = (source_matrix.v[i][j] as f64 * scale) as i32;
+                dst_matrix.v[i][j] = (source_matrix.v[i][j] as f64 * scale).round() as i32;
             }
         }
+        // The saturating narrow in the pixel kernel can address any u16.
+        // Replicate the last sample to implement the upper clamp.
+        let last = self.gamma[gamma_lut - 1];
+        self.gamma[gamma_lut..].fill(last);
         TransformMatrixShaperFpOptVec {
             linear: new_box_linear,
-            gamma: self.gamma.clone(),
+            gamma: self.gamma,
             adaptation_matrix: dst_matrix,
         }
     }
@@ -448,7 +553,7 @@ macro_rules! create_rgb_xyz_dependant_executor_to_v {
 ))]
 #[allow(unused)]
 macro_rules! create_in_place_opt_rgb_xyz_fp_to_v {
-    ($dep_name: ident, $dependant: ident, $resolution: ident, $shaper: ident) => {
+    ($dep_name: ident, $dependant: ident, $shaper: ident, $($tables: tt)+) => {
         pub(crate) fn $dep_name<
             T: Clone + Send + Sync + Default + PointeeSizeExpressible + Copy + 'static,
             const LINEAR_CAP: usize,
@@ -462,7 +567,7 @@ macro_rules! create_in_place_opt_rgb_xyz_fp_to_v {
         where
             u32: AsPrimitive<T>,
         {
-            let q2_13_profile = profile.to_q2_13_i::<$resolution, PRECISION>(gamma_lut, bit_depth);
+            let q2_13_profile = profile.$($tables)+(gamma_lut, bit_depth);
             if layout == Layout::Rgba {
                 return Ok(Arc::new($dependant::<
                     T,
@@ -802,6 +907,10 @@ use crate::conversions::neon::TransformShaperRgbNeon;
 #[cfg(all(target_arch = "aarch64", feature = "neon_shaper_optimized_paths"))]
 use crate::conversions::neon::TransformShaperRgbOptNeon;
 use crate::conversions::rgbxyz_fixed::TransformMatrixShaperFpOptVec;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use crate::conversions::rgbxyz_fixed::{
+    SPLIT_FRACTION, TransformMatrixShaperPremultiplied, TransformMatrixShaperSplit,
+};
 use crate::conversions::rgbxyz_fixed::{
     TransformMatrixShaperFixedPointOpt, TransformMatrixShaperFp,
 };
@@ -850,8 +959,8 @@ use crate::conversions::neon::TransformShaperQ2_13NeonOpt;
 create_in_place_opt_rgb_xyz_fp_to_v!(
     make_rgb_xyz_in_place_transform_q2_13_opt,
     TransformShaperQ2_13NeonOpt,
-    i16,
-    TransformMatrixShaperOptimized
+    TransformMatrixShaperOptimized,
+    to_q2_13_i::<i16, PRECISION>
 );
 
 #[cfg(all(
@@ -891,8 +1000,8 @@ use crate::conversions::sse::TransformShaperQ2_13OptSse;
 create_in_place_opt_rgb_xyz_fp_to_v!(
     make_sse_rgb_xyz_in_place_transform_q2_13_opt,
     TransformShaperQ2_13OptSse,
-    i32,
-    TransformMatrixShaperOptimized
+    TransformMatrixShaperOptimized,
+    into_premultiplied::<PRECISION>
 );
 
 #[cfg(all(
@@ -910,8 +1019,8 @@ use crate::conversions::avx::TransformShaperRgbQ2_13OptAvx;
 create_in_place_opt_rgb_xyz_fp_to_v!(
     make_avx_rgb_xyz_in_place_transform_q2_13_opt,
     TransformShaperRgbQ2_13OptAvx,
-    i32,
-    TransformMatrixShaperOptimized
+    TransformMatrixShaperOptimized,
+    into_q2_13_split::<PRECISION>
 );
 
 #[allow(unused)]

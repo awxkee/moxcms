@@ -118,7 +118,13 @@ impl PackedWeight for PackedWeightF32 {
     fn pack(weight: BarycentricWeight<f32>) -> Self {
         Self {
             x: weight.x as u32,
-            w: if weight.x_n == weight.x { 0. } else { weight.w },
+            // Never negative, the negative zero included: [tetra_sort_f32]
+            // may order weights by their bits.
+            w: if weight.x_n != weight.x && weight.w > 0. {
+                weight.w
+            } else {
+                0.
+            },
         }
     }
     #[inline(always)]
@@ -320,6 +326,10 @@ pub(crate) fn scale_offsets(stride: u32, offsets: (u32, u32, u32, u32)) -> (u32,
 }
 
 /// Sorts weights descending, returns `(max, mid, min, offset of max axis, offset of min axis)`.
+///
+/// Weights are never negative, see [PackedWeightF32]. On x86 they are ordered
+/// by their bits, which is the same order: `max` and `min` of floats take
+/// 3 instructions each there for the sake of NaN.
 #[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn tetra_sort_f32(
@@ -330,6 +340,54 @@ pub(crate) fn tetra_sort_f32(
     oy: u32,
     oz: u32,
 ) -> (f32, f32, f32, u32, u32) {
+    if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+        let (w_max, w_mid, w_min, o_max, o_min) =
+            tetra_sort(rx.to_bits(), ry.to_bits(), rz.to_bits(), ox, oy, oz);
+        let weight = f32::from_bits;
+        (weight(w_max), weight(w_mid), weight(w_min), o_max, o_min)
+    } else {
+        tetra_sort(rx, ry, rz, ox, oy, oz)
+    }
+}
+
+/// A weight of the tetrahedral sort: a float, or the bits of one that is not negative.
+pub(crate) trait TetraWeight: Copy + PartialOrd {
+    fn max(self, other: Self) -> Self;
+    fn min(self, other: Self) -> Self;
+}
+
+impl TetraWeight for f32 {
+    #[inline(always)]
+    fn max(self, other: Self) -> Self {
+        f32::max(self, other)
+    }
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        f32::min(self, other)
+    }
+}
+
+impl TetraWeight for u32 {
+    #[inline(always)]
+    fn max(self, other: Self) -> Self {
+        Ord::max(self, other)
+    }
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        Ord::min(self, other)
+    }
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+fn tetra_sort<W: TetraWeight>(
+    rx: W,
+    ry: W,
+    rz: W,
+    ox: u32,
+    oy: u32,
+    oz: u32,
+) -> (W, W, W, u32, u32) {
     let xy = rx >= ry;
     let hi_w = rx.max(ry);
     let lo_w = rx.min(ry);
@@ -900,5 +958,42 @@ impl<const GRID_SIZE: usize> Trilinear<GRID_SIZE> {
         let dz = T::from(db);
 
         c0.neg_mla(c0, dz).mla(c1, w2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Weights that are not negative sort by their bits as they do by value.
+    #[test]
+    fn tetra_sort_by_bits_is_the_sort_by_value() {
+        let weights = [
+            0f32,
+            f32::MIN_POSITIVE,
+            1e-7,
+            0.25,
+            0.5,
+            0.5000001,
+            0.999,
+            1.,
+        ];
+        for &rx in &weights {
+            for &ry in &weights {
+                for &rz in &weights {
+                    let by_value = tetra_sort(rx, ry, rz, 100, 10, 1);
+                    let (a, b, c, o_max, o_min) =
+                        tetra_sort(rx.to_bits(), ry.to_bits(), rz.to_bits(), 100, 10, 1);
+                    let by_bits = (
+                        f32::from_bits(a),
+                        f32::from_bits(b),
+                        f32::from_bits(c),
+                        o_max,
+                        o_min,
+                    );
+                    assert_eq!(by_value, by_bits, "{rx} {ry} {rz}");
+                }
+            }
+        }
     }
 }

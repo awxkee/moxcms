@@ -36,6 +36,7 @@
 pub(crate) unsafe trait Is128BitsUnaligned {}
 
 unsafe impl Is128BitsUnaligned for [u16; 8] {}
+unsafe impl Is128BitsUnaligned for [i16; 8] {}
 
 unsafe impl Is128BitsUnaligned for [i32; 4] {}
 unsafe impl Is128BitsUnaligned for [u32; 4] {}
