@@ -9,7 +9,7 @@ name = "moxcms"
 crate-type = ["cdylib"]
 
 [dependencies]
-moxcms = { path = "..", features = ["any_to_any", "options"] }
+moxcms = { path = "..", features = ["any_to_any", "extended_range", "options"] }
 
 [features]
 # Required by cargo-c, which builds this crate.
