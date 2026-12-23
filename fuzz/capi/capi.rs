@@ -22,14 +22,15 @@ fuzz_target!(|data: (u8, u8, u8, u8, u8, u8, u8)| {
 
     let profile = |i: u8| {
         let data = PROFILES[i as usize % PROFILES.len()];
-        moxcms_profile_new(data.as_ptr().cast(), data.len()).unwrap()
+        moxcms_profile_new(data.as_ptr().cast(), data.len(), None).unwrap()
     };
     let transform = moxcms_transform_new(
-        &profile(data.0),
+        Some(&profile(data.0)),
         MoxcmsLayout(src_layout as u32),
-        &profile(data.1),
+        Some(&profile(data.1)),
         MoxcmsLayout(dst_layout as u32),
         MoxcmsFormat(format as u32),
+        None,
         None,
     );
     if let Some(transform) = transform {
@@ -37,10 +38,11 @@ fuzz_target!(|data: (u8, u8, u8, u8, u8, u8, u8)| {
         let src = vec![data.6; size * CHANNELS[src_layout]];
         let mut dst = vec![0u8; size * CHANNELS[dst_layout]];
         moxcms_transform_run(
-            &transform,
+            Some(&transform),
             src.as_ptr().cast(),
             dst.as_mut_ptr().cast(),
             n_pixels,
+            None,
         );
     }
 });
