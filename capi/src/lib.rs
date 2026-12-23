@@ -2,13 +2,14 @@ use moxcms::{
     BarycentricWeightScale, CmsError, ColorProfile, InterpolationMethod, Layout, RenderingIntent,
     TransformExecutor, TransformOptions, Xyzd,
 };
+use std::any::type_name;
 use std::ffi::{CString, c_char, c_void};
-use std::mem::MaybeUninit;
+use std::mem::{MaybeUninit, transmute_copy};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::{ptr, slice};
 
-#[repr(u32)]
+#[repr(C)]
 pub enum MoxcmsErrorCode {
     /// A bug in moxcms, with the reason on stderr.
     Panic = 1,
@@ -82,78 +83,79 @@ impl From<&CmsError> for MoxcmsErrorCode {
 }
 
 /// CMYK without alpha is RGBA.
-#[repr(transparent)]
-#[derive(PartialEq, Eq)]
-pub struct MoxcmsLayout(pub u32);
+#[repr(C)]
+pub enum MoxcmsLayout {
+    Rgb,
+    Rgba,
+    Gray,
+    GrayAlpha,
+    Inks5,
+    Inks6,
+    Inks7,
+    Inks8,
+    Inks9,
+    Inks10,
+    Inks11,
+    Inks12,
+    Inks13,
+    Inks14,
+    Inks15,
+    Cmyka,
+}
 
-pub const MOXCMS_LAYOUT_RGB: MoxcmsLayout = MoxcmsLayout(0);
-pub const MOXCMS_LAYOUT_RGBA: MoxcmsLayout = MoxcmsLayout(1);
-pub const MOXCMS_LAYOUT_GRAY: MoxcmsLayout = MoxcmsLayout(2);
-pub const MOXCMS_LAYOUT_GRAY_ALPHA: MoxcmsLayout = MoxcmsLayout(3);
-pub const MOXCMS_LAYOUT_INKS5: MoxcmsLayout = MoxcmsLayout(4);
-pub const MOXCMS_LAYOUT_INKS6: MoxcmsLayout = MoxcmsLayout(5);
-pub const MOXCMS_LAYOUT_INKS7: MoxcmsLayout = MoxcmsLayout(6);
-pub const MOXCMS_LAYOUT_INKS8: MoxcmsLayout = MoxcmsLayout(7);
-pub const MOXCMS_LAYOUT_INKS9: MoxcmsLayout = MoxcmsLayout(8);
-pub const MOXCMS_LAYOUT_INKS10: MoxcmsLayout = MoxcmsLayout(9);
-pub const MOXCMS_LAYOUT_INKS11: MoxcmsLayout = MoxcmsLayout(10);
-pub const MOXCMS_LAYOUT_INKS12: MoxcmsLayout = MoxcmsLayout(11);
-pub const MOXCMS_LAYOUT_INKS13: MoxcmsLayout = MoxcmsLayout(12);
-pub const MOXCMS_LAYOUT_INKS14: MoxcmsLayout = MoxcmsLayout(13);
-pub const MOXCMS_LAYOUT_INKS15: MoxcmsLayout = MoxcmsLayout(14);
-pub const MOXCMS_LAYOUT_CMYKA: MoxcmsLayout = MoxcmsLayout(15);
-
-impl MoxcmsLayout {
-    fn get(self) -> Result<Layout, CmsError> {
-        Ok(match self {
-            MOXCMS_LAYOUT_RGB => Layout::Rgb,
-            MOXCMS_LAYOUT_RGBA => Layout::Rgba,
-            MOXCMS_LAYOUT_GRAY => Layout::Gray,
-            MOXCMS_LAYOUT_GRAY_ALPHA => Layout::GrayAlpha,
-            MOXCMS_LAYOUT_INKS5 => Layout::Inks5,
-            MOXCMS_LAYOUT_INKS6 => Layout::Inks6,
-            MOXCMS_LAYOUT_INKS7 => Layout::Inks7,
-            MOXCMS_LAYOUT_INKS8 => Layout::Inks8,
-            MOXCMS_LAYOUT_INKS9 => Layout::Inks9,
-            MOXCMS_LAYOUT_INKS10 => Layout::Inks10,
-            MOXCMS_LAYOUT_INKS11 => Layout::Inks11,
-            MOXCMS_LAYOUT_INKS12 => Layout::Inks12,
-            MOXCMS_LAYOUT_INKS13 => Layout::Inks13,
-            MOXCMS_LAYOUT_INKS14 => Layout::Inks14,
-            MOXCMS_LAYOUT_INKS15 => Layout::Inks15,
-            MOXCMS_LAYOUT_CMYKA => Layout::Cmyka,
-            _ => return Err(CmsError::InvalidLayout),
-        })
+fn layout(layout: MaybeUninit<MoxcmsLayout>) -> Layout {
+    match check(layout, MoxcmsLayout::Cmyka) {
+        MoxcmsLayout::Rgb => Layout::Rgb,
+        MoxcmsLayout::Rgba => Layout::Rgba,
+        MoxcmsLayout::Gray => Layout::Gray,
+        MoxcmsLayout::GrayAlpha => Layout::GrayAlpha,
+        MoxcmsLayout::Inks5 => Layout::Inks5,
+        MoxcmsLayout::Inks6 => Layout::Inks6,
+        MoxcmsLayout::Inks7 => Layout::Inks7,
+        MoxcmsLayout::Inks8 => Layout::Inks8,
+        MoxcmsLayout::Inks9 => Layout::Inks9,
+        MoxcmsLayout::Inks10 => Layout::Inks10,
+        MoxcmsLayout::Inks11 => Layout::Inks11,
+        MoxcmsLayout::Inks12 => Layout::Inks12,
+        MoxcmsLayout::Inks13 => Layout::Inks13,
+        MoxcmsLayout::Inks14 => Layout::Inks14,
+        MoxcmsLayout::Inks15 => Layout::Inks15,
+        MoxcmsLayout::Cmyka => Layout::Cmyka,
     }
 }
 
 /// U10 and U12 samples are uint16_t, and floats are normalized to 0 to 1.
-#[repr(transparent)]
-#[derive(PartialEq, Eq)]
-pub struct MoxcmsFormat(pub u32);
+#[repr(C)]
+pub enum MoxcmsFormat {
+    U8,
+    U10,
+    U12,
+    U16,
+    F32,
+    F64,
+}
 
-pub const MOXCMS_FORMAT_U8: MoxcmsFormat = MoxcmsFormat(0);
-pub const MOXCMS_FORMAT_U10: MoxcmsFormat = MoxcmsFormat(1);
-pub const MOXCMS_FORMAT_U12: MoxcmsFormat = MoxcmsFormat(2);
-pub const MOXCMS_FORMAT_U16: MoxcmsFormat = MoxcmsFormat(3);
-pub const MOXCMS_FORMAT_F32: MoxcmsFormat = MoxcmsFormat(4);
-pub const MOXCMS_FORMAT_F64: MoxcmsFormat = MoxcmsFormat(5);
+#[repr(C)]
+pub enum MoxcmsInterpolation {
+    Linear,
+    Tetrahedral,
+    Pyramid,
+    Prism,
+}
 
-#[repr(transparent)]
-#[derive(PartialEq, Eq)]
-pub struct MoxcmsInterpolation(u32);
+#[repr(C)]
+pub enum MoxcmsWeightScale {
+    Low,
+    High,
+}
 
-pub const MOXCMS_INTERPOLATION_LINEAR: MoxcmsInterpolation = MoxcmsInterpolation(0);
-pub const MOXCMS_INTERPOLATION_TETRAHEDRAL: MoxcmsInterpolation = MoxcmsInterpolation(1);
-pub const MOXCMS_INTERPOLATION_PYRAMID: MoxcmsInterpolation = MoxcmsInterpolation(2);
-pub const MOXCMS_INTERPOLATION_PRISM: MoxcmsInterpolation = MoxcmsInterpolation(3);
-
-#[repr(transparent)]
-#[derive(PartialEq, Eq)]
-pub struct MoxcmsWeightScale(u32);
-
-pub const MOXCMS_WEIGHT_SCALE_LOW: MoxcmsWeightScale = MoxcmsWeightScale(0);
-pub const MOXCMS_WEIGHT_SCALE_HIGH: MoxcmsWeightScale = MoxcmsWeightScale(1);
+/// C can pass numbers that are not in the enum, which must count from 0 to last.
+fn check<T>(value: MaybeUninit<T>, last: T) -> T {
+    const { assert!(size_of::<T>() == size_of::<u32>()) };
+    let known = unsafe { transmute_copy::<_, u32>(&value) <= transmute_copy(&last) };
+    assert!(known, "unknown {}", type_name::<T>());
+    unsafe { value.assume_init() }
+}
 
 /// Set on failure if not NULL. Free it with moxcms_error_free.
 type MoxcmsErrorOut<'a> = Option<&'a mut MaybeUninit<Box<MoxcmsError>>>;
@@ -240,9 +242,9 @@ pub extern "C" fn moxcms_transform_options_new() -> Box<TransformOptions> {
 #[unsafe(no_mangle)]
 pub extern "C" fn moxcms_transform_options_set_intent(
     options: Option<&mut TransformOptions>,
-    intent: u32,
+    intent: MaybeUninit<RenderingIntent>,
 ) {
-    options.unwrap().rendering_intent = intent.try_into().unwrap_or_default();
+    options.unwrap().rendering_intent = check(intent, RenderingIntent::AbsoluteColorimetric);
 }
 
 #[unsafe(no_mangle)]
@@ -264,29 +266,25 @@ pub extern "C" fn moxcms_transform_options_set_fixed_point(
 #[unsafe(no_mangle)]
 pub extern "C" fn moxcms_transform_options_set_interpolation(
     options: Option<&mut TransformOptions>,
-    interpolation: MoxcmsInterpolation,
-) -> bool {
-    options.unwrap().interpolation_method = match interpolation {
-        MOXCMS_INTERPOLATION_LINEAR => InterpolationMethod::Linear,
-        MOXCMS_INTERPOLATION_TETRAHEDRAL => InterpolationMethod::Tetrahedral,
-        MOXCMS_INTERPOLATION_PYRAMID => InterpolationMethod::Pyramid,
-        MOXCMS_INTERPOLATION_PRISM => InterpolationMethod::Prism,
-        _ => return false,
+    interpolation: MaybeUninit<MoxcmsInterpolation>,
+) {
+    options.unwrap().interpolation_method = match check(interpolation, MoxcmsInterpolation::Prism) {
+        MoxcmsInterpolation::Linear => InterpolationMethod::Linear,
+        MoxcmsInterpolation::Tetrahedral => InterpolationMethod::Tetrahedral,
+        MoxcmsInterpolation::Pyramid => InterpolationMethod::Pyramid,
+        MoxcmsInterpolation::Prism => InterpolationMethod::Prism,
     };
-    true
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn moxcms_transform_options_set_weight_scale(
     options: Option<&mut TransformOptions>,
-    scale: MoxcmsWeightScale,
-) -> bool {
-    options.unwrap().barycentric_weight_scale = match scale {
-        MOXCMS_WEIGHT_SCALE_LOW => BarycentricWeightScale::Low,
-        MOXCMS_WEIGHT_SCALE_HIGH => BarycentricWeightScale::High,
-        _ => return false,
+    scale: MaybeUninit<MoxcmsWeightScale>,
+) {
+    options.unwrap().barycentric_weight_scale = match check(scale, MoxcmsWeightScale::High) {
+        MoxcmsWeightScale::Low => BarycentricWeightScale::Low,
+        MoxcmsWeightScale::High => BarycentricWeightScale::High,
     };
-    true
 }
 
 #[unsafe(no_mangle)]
@@ -296,26 +294,25 @@ pub extern "C" fn moxcms_transform_options_free(_: Option<Box<TransformOptions>>
 #[unsafe(no_mangle)]
 pub extern "C" fn moxcms_transform_new(
     src: Option<&ColorProfile>,
-    src_layout: MoxcmsLayout,
+    src_layout: MaybeUninit<MoxcmsLayout>,
     dst: Option<&ColorProfile>,
-    dst_layout: MoxcmsLayout,
-    format: MoxcmsFormat,
+    dst_layout: MaybeUninit<MoxcmsLayout>,
+    format: MaybeUninit<MoxcmsFormat>,
     options: Option<&TransformOptions>,
     error: MoxcmsErrorOut,
 ) -> Option<Box<Transform>> {
     let (src, dst) = (src.unwrap(), dst.unwrap());
+    let (from, to) = (layout(src_layout), layout(dst_layout));
+    let format = check(format, MoxcmsFormat::F64);
     let opts = options.copied().unwrap_or_default();
     guard(error, || {
-        let from = src_layout.get()?;
-        let to = dst_layout.get()?;
         Ok(Box::new(match format {
-            MOXCMS_FORMAT_U8 => erase(src.create_transform_8bit(from, dst, to, opts)?, from, to),
-            MOXCMS_FORMAT_U10 => erase(src.create_transform_10bit(from, dst, to, opts)?, from, to),
-            MOXCMS_FORMAT_U12 => erase(src.create_transform_12bit(from, dst, to, opts)?, from, to),
-            MOXCMS_FORMAT_U16 => erase(src.create_transform_16bit(from, dst, to, opts)?, from, to),
-            MOXCMS_FORMAT_F32 => erase(src.create_transform_f32(from, dst, to, opts)?, from, to),
-            MOXCMS_FORMAT_F64 => erase(src.create_transform_f64(from, dst, to, opts)?, from, to),
-            _ => return Err(CmsError::UnsupportedProfileConnection),
+            MoxcmsFormat::U8 => erase(src.create_transform_8bit(from, dst, to, opts)?, from, to),
+            MoxcmsFormat::U10 => erase(src.create_transform_10bit(from, dst, to, opts)?, from, to),
+            MoxcmsFormat::U12 => erase(src.create_transform_12bit(from, dst, to, opts)?, from, to),
+            MoxcmsFormat::U16 => erase(src.create_transform_16bit(from, dst, to, opts)?, from, to),
+            MoxcmsFormat::F32 => erase(src.create_transform_f32(from, dst, to, opts)?, from, to),
+            MoxcmsFormat::F64 => erase(src.create_transform_f64(from, dst, to, opts)?, from, to),
         }))
     })
 }

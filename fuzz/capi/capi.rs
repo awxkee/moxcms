@@ -1,18 +1,20 @@
 #![no_main]
 
+#[allow(dead_code)]
 #[path = "../../capi/src/lib.rs"]
 mod capi;
 
 use capi::*;
 use libfuzzer_sys::fuzz_target;
+use std::mem::transmute;
 
 const PROFILES: [&[u8]; 3] = [
     include_bytes!("../../assets/Display P3.icc"),
     include_bytes!("../../assets/Generic Gray Gamma 2.2 Profile.icc"),
     include_bytes!("../../assets/us_swop_coated.icc"),
 ];
-const CHANNELS: [usize; 17] = [3, 4, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 5, 0];
-const SAMPLE_SIZES: [usize; 7] = [1, 2, 2, 2, 4, 8, 0];
+const CHANNELS: [usize; 16] = [3, 4, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 5];
+const SAMPLE_SIZES: [usize; 6] = [1, 2, 2, 2, 4, 8];
 
 fuzz_target!(|data: (u8, u8, u8, u8, u8, u8, u8)| {
     let src_layout = data.2 as usize % CHANNELS.len();
@@ -26,10 +28,10 @@ fuzz_target!(|data: (u8, u8, u8, u8, u8, u8, u8)| {
     };
     let transform = moxcms_transform_new(
         Some(&profile(data.0)),
-        MoxcmsLayout(src_layout as u32),
+        unsafe { transmute(src_layout as u32) },
         Some(&profile(data.1)),
-        MoxcmsLayout(dst_layout as u32),
-        MoxcmsFormat(format as u32),
+        unsafe { transmute(dst_layout as u32) },
+        unsafe { transmute(format as u32) },
         None,
         None,
     );
