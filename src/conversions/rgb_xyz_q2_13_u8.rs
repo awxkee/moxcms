@@ -135,18 +135,197 @@ impl MatrixShaperU8<u64> {
 
         // The gamma table is spread over all 16-bit positions: whatever a lane
         // holds, it is a valid position, already clamped to the table ends.
-        let src_gamma = profile.gamma;
-        let to_lut = last as f32 / scale;
-        let mut gamma = boxed_array::<u8, 65536>(0);
-        for (i, dst) in gamma.iter_mut().enumerate() {
-            let x = ((i as f32 - bias) * to_lut).round().max(0.) as usize;
-            *dst = src_gamma[x.min(last)];
+        let mut gamma = profile.gamma;
+        // For three positions per gamma entry the nearest rounding
+        // boundary is 1/6 of an entry away. Over this range f32 error
+        // is below 0.001. The bias is integral by construction.
+        const SAMPLES: usize = 4096;
+        let last_bias = gamma.len() - 3 * SAMPLES + 1;
+        if gamma_lut == SAMPLES && steps == 3. && (1.0..=last_bias as f32).contains(&bias) {
+            let start = bias as usize - 1;
+            let (low, high) = (gamma[0], gamma[last]);
+            // Expand backwards in the original allocation. The first write
+            // for sample i is at start + 3*i, never before i.
+            for i in (0..SAMPLES).rev() {
+                let v = gamma[i];
+                let j = start + 3 * i;
+                gamma[j..j + 3].fill(v);
+            }
+            gamma[..start].fill(low);
+            gamma[start + 3 * SAMPLES..].fill(high);
+        } else {
+            let src_gamma = gamma;
+            gamma = boxed_array::<u8, 65536>(0);
+            let to_lut = last as f32 / scale;
+            for (i, dst) in gamma.iter_mut().enumerate() {
+                let x = ((i as f32 - bias) * to_lut).round().max(0.) as usize;
+                *dst = src_gamma[x.min(last)];
+            }
         }
         Self {
             linear,
             gamma,
             gamma_lut,
         }
+    }
+}
+
+/// When a matrix changes only the transfer curve, a single 256-byte
+/// table can often represent the entire packed transform.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    feature = "neon_shaper_fixed_point_paths"
+))]
+mod direct {
+    use super::*;
+    use std::arch::aarch64::*;
+
+    pub(super) struct Curve<const CHANNELS: usize>([u8; 256]);
+
+    impl<const C: usize> Curve<C> {
+        pub(super) fn new(profile: &MatrixShaperU8Q2_13) -> Option<Self> {
+            if !std::arch::is_aarch64_feature_detected!("neon") {
+                return None;
+            }
+            let mut curve = [0; 256];
+            for j in 0..3 {
+                let lane = |x: u64| (x >> (FIRST + j as u32 * LANE)) & ((1 << LANE) - 1);
+                // Bound every contribution of the other two channels,
+                // including the bias and the fractional bits.
+                let (mut lo, mut hi) = (0, 0);
+                for (c, table) in profile.linear.iter().enumerate() {
+                    if c != j {
+                        let values = table.iter().copied().map(lane);
+                        lo += values.clone().min()?;
+                        hi += values.max()?;
+                    }
+                }
+                // Limit the proof to at most two gamma positions per sample.
+                if hi - lo > 1 << FRACTION {
+                    return None;
+                }
+                for (out, &x) in curve.iter_mut().zip(profile.linear[j].iter()) {
+                    let x = lane(x);
+                    // Reject any possible carry into the following lane.
+                    if x + hi >= (1 << LANE) {
+                        return None;
+                    }
+                    let start = ((x + lo) >> FRACTION) as usize;
+                    let end = ((x + hi) >> FRACTION) as usize;
+                    if j == 0 {
+                        *out = profile.gamma[start];
+                    }
+                    if !profile.gamma[start..=end].iter().all(|v| v == out) {
+                        return None;
+                    }
+                }
+            }
+            Some(Self(curve))
+        }
+
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn lookup(&self) -> impl Fn(&[u8; 16]) -> [u8; 16] {
+            // SAFETY: four 64-byte loads cover the 256-byte array exactly.
+            let [a, b, c, d] =
+                std::array::from_fn(|i| unsafe { vld1q_u8_x4(self.0[i * 64..].as_ptr()) });
+            // SAFETY: both buffers have exactly 16 bytes. Each TBL lookup
+            // returns zero outside its quarter, so only one contributes.
+            move |src| unsafe {
+                let x = vld1q_u8(src.as_ptr());
+                let y0 = vqtbl4q_u8(a, x);
+                let y1 = vqtbl4q_u8(b, vsubq_u8(x, vdupq_n_u8(64)));
+                let y2 = vqtbl4q_u8(c, vsubq_u8(x, vdupq_n_u8(128)));
+                let y3 = vqtbl4q_u8(d, vsubq_u8(x, vdupq_n_u8(192)));
+                let mut y = vorrq_u8(vorrq_u8(y0, y1), vorrq_u8(y2, y3));
+                if C == 4 {
+                    y = vbslq_u8(vreinterpretq_u8_u32(vdupq_n_u32(0xff000000)), x, y);
+                }
+                let mut out = [0; 16];
+                vst1q_u8(out.as_mut_ptr(), y);
+                out
+            }
+        }
+    }
+    impl<const C: usize> TransformExecutor<u8> for Curve<C> {
+        fn transform(&self, src: &[u8], dst: &mut [u8]) -> Result<(), CmsError> {
+            if src.len() / C != dst.len() / C {
+                return Err(CmsError::LaneSizeMismatch);
+            }
+            if !src.len().is_multiple_of(C) || !dst.len().is_multiple_of(C) {
+                return Err(CmsError::LaneMultipleOfChannels);
+            }
+            // SAFETY: construction checked NEON support.
+            let lookup = unsafe { self.lookup() };
+            let (blocks, tail) = src.as_chunks::<16>();
+            let (out, rem) = dst.as_chunks_mut::<16>();
+            for (s, d) in blocks.iter().zip(out) {
+                *d = lookup(s);
+            }
+            for (i, (s, d)) in tail.iter().zip(rem).enumerate() {
+                *d = if C == 4 && i % 4 == 3 {
+                    *s
+                } else {
+                    self.0[*s as usize]
+                };
+            }
+            Ok(())
+        }
+    }
+    #[cfg(feature = "in_place")]
+    impl<const C: usize> InPlaceTransformExecutor<u8> for Curve<C> {
+        fn transform(&self, dst: &mut [u8]) -> Result<(), CmsError> {
+            if !dst.len().is_multiple_of(C) {
+                return Err(CmsError::LaneMultipleOfChannels);
+            }
+            // SAFETY: construction checked NEON support.
+            let lookup = unsafe { self.lookup() };
+            let (out, rem) = dst.as_chunks_mut::<16>();
+            for d in out {
+                *d = lookup(d);
+            }
+            for (i, d) in rem.iter_mut().enumerate() {
+                if C != 4 || i % 4 != 3 {
+                    *d = self.0[*d as usize];
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn direct_curve_respects_alpha_and_rejects_cross_terms() {
+        if !std::arch::is_aarch64_feature_detected!("neon") {
+            return;
+        }
+        let mut p = MatrixShaperU8Q2_13 {
+            linear: std::array::from_fn(|_| boxed_array::<u64, 256>(0)),
+            gamma: boxed_array::<u8, 65536>(0),
+            gamma_lut: 4096,
+        };
+        for i in 0..256 {
+            for (c, table) in p.linear.iter_mut().enumerate() {
+                table[i] = (i as u64) << u64::SHIFTS[c];
+            }
+            p.gamma[i] = 255 - i as u8;
+        }
+        let f = Curve::<4>::new(&p).unwrap();
+        let src: Vec<u8> = (0..=255u8).chain([8, 9, 10, 17]).collect();
+        let mut dst = vec![0; src.len()];
+        TransformExecutor::transform(&f, &src, &mut dst).unwrap();
+        for (i, (&s, &d)) in src.iter().zip(&dst).enumerate() {
+            assert_eq!(d, if i % 4 == 3 { s } else { 255 - s });
+        }
+        #[cfg(feature = "in_place")]
+        {
+            let mut buf = src.clone();
+            InPlaceTransformExecutor::transform(&f, &mut buf).unwrap();
+            assert_eq!(buf, dst);
+        }
+        // A contribution from green can change red by one gamma position.
+        p.linear[1][10] |= 1 << u64::SHIFTS[0];
+        assert!(Curve::<4>::new(&p).is_none());
     }
 }
 
@@ -161,6 +340,23 @@ macro_rules! create_rgb_xyz_q2_13_u8_executor {
             const RGB: u8 = Layout::Rgb as u8;
             const RGBA: u8 = Layout::Rgba as u8;
             let profile = MatrixShaperU8Q2_13::new(profile, gamma_lut);
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                feature = "neon_shaper_fixed_point_paths"
+            ))]
+            if src_layout == dst_layout {
+                if src_layout == Layout::Rgb
+                    && let Some(f) = direct::Curve::<3>::new(&profile)
+                {
+                    return Ok(Arc::new(f));
+                }
+                if src_layout == Layout::Rgba
+                    && let Some(f) = direct::Curve::<4>::new(&profile)
+                {
+                    return Ok(Arc::new(f));
+                }
+            }
             Ok(match (src_layout, dst_layout) {
                 (Layout::Rgba, Layout::Rgba) => Arc::new($dependant::<RGBA, RGBA> { profile }),
                 (Layout::Rgb, Layout::Rgba) => Arc::new($dependant::<RGB, RGBA> { profile }),
@@ -183,6 +379,23 @@ macro_rules! create_rgb_xyz_q2_13_u8_in_place_executor {
             const RGB: u8 = Layout::Rgb as u8;
             const RGBA: u8 = Layout::Rgba as u8;
             let profile = MatrixShaperU8Q2_13::new(profile, gamma_lut);
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                feature = "neon_shaper_fixed_point_paths"
+            ))]
+            {
+                if layout == Layout::Rgb
+                    && let Some(f) = direct::Curve::<3>::new(&profile)
+                {
+                    return Ok(Arc::new(f));
+                }
+                if layout == Layout::Rgba
+                    && let Some(f) = direct::Curve::<4>::new(&profile)
+                {
+                    return Ok(Arc::new(f));
+                }
+            }
             Ok(match layout {
                 Layout::Rgba => Arc::new($dependant::<RGBA, RGBA> { profile }),
                 Layout::Rgb => Arc::new($dependant::<RGB, RGB> { profile }),
@@ -409,6 +622,33 @@ mod tests {
                 expected,
                 "value {v}"
             );
+        }
+    }
+
+    #[test]
+    fn gamma_triplets_match_rounded_positions() {
+        let mut linear = boxed_array::<f32, 256>(0.);
+        linear[255] = 1.;
+        let mut gamma = boxed_array::<u8, 65536>(0);
+        for (i, v) in gamma.iter_mut().enumerate().take(4096) {
+            *v = i.wrapping_mul(17).wrapping_add(5) as u8;
+        }
+        for offset in [0., 0.25, 1.] {
+            let shaper = MatrixShaperU8Q2_13::new(
+                TransformMatrixShaperOptimized {
+                    linear: linear.clone(),
+                    gamma: gamma.clone(),
+                    adaptation_matrix: Matrix3f {
+                        v: [[1. + offset, -offset, 0.], [0., 1., 0.], [0., 0., 1.]],
+                    },
+                },
+                4096,
+            );
+            let bias = (offset * 12285.0).ceil() + 4.;
+            for (i, &entry) in shaper.gamma.iter().enumerate() {
+                let x = ((i as f32 - bias) * (4095. / 12285.)).round() as usize;
+                assert_eq!(entry, gamma[x.min(4095)], "position {i}, bias {bias}");
+            }
         }
     }
 

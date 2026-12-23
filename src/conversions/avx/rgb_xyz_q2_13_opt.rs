@@ -28,8 +28,10 @@
  */
 #![cfg(feature = "avx_shaper_fixed_point_paths")]
 use crate::conversions::avx::AvxAlignedU16;
-use crate::conversions::rgbxyz_fixed::TransformMatrixShaperFpOptVec;
-use crate::conversions::simd::x86::{_mm_broadcast_ss, _mm_storeu_si128, _mm256_storeu_si256};
+use crate::conversions::rgbxyz_fixed::{SPLIT_FRACTION, TransformMatrixShaperSplit};
+use crate::conversions::simd::x86::{
+    _mm_broadcast_ss, _mm_loadu_si128, _mm_storeu_si128, _mm256_storeu_si256,
+};
 use crate::transform::PointeeSizeExpressible;
 use crate::{CmsError, Layout, TransformExecutor};
 use num_traits::AsPrimitive;
@@ -45,13 +47,31 @@ pub(crate) fn _xmm_broadcast_epi32(f: &i32) -> __m128i {
     _mm_castps_si128(_mm_broadcast_ss(&float_ref))
 }
 
+/// The matrix over split table entries of 2 pixels, see [TransformMatrixShaperSplit]:
+/// the sum of the 3 terms with `precision` bits of fraction and the rounding.
+///
+/// `madd` multiplies the position by the coefficient and the fraction by its top
+/// bits, then the top bits of the position by the rest of the coefficient.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn matrix_avx2(z: [__m256i; 3], m: [__m256i; 3], d: [__m256i; 3], rnd: __m256i) -> __m256i {
+    let term = |i: usize| {
+        let top = _mm256_srli_epi16::<{ SPLIT_FRACTION as i32 }>(z[i]);
+        _mm256_add_epi32(_mm256_madd_epi16(z[i], m[i]), _mm256_madd_epi16(top, d[i]))
+    };
+    _mm256_add_epi32(
+        _mm256_add_epi32(term(0), rnd),
+        _mm256_add_epi32(term(1), term(2)),
+    )
+}
+
 pub(crate) struct TransformShaperRgbQ2_13OptAvx<
     T: Copy,
     const SRC_LAYOUT: u8,
     const DST_LAYOUT: u8,
     const PRECISION: i32,
 > {
-    pub(crate) profile: TransformMatrixShaperFpOptVec<i32, i16, T>,
+    pub(crate) profile: TransformMatrixShaperSplit<T>,
     pub(crate) bit_depth: usize,
     pub(crate) gamma_lut: usize,
 }
@@ -84,24 +104,19 @@ where
             return Err(CmsError::LaneMultipleOfChannels);
         }
 
-        let t = self.profile.adaptation_matrix.transpose();
-
         let max_colors = ((1 << self.bit_depth) - 1).as_();
 
         let lut_lin = &self.profile.linear;
         assert_lut_min_len!(T, lut_lin.len());
 
-        let m0 = _mm256_setr_epi16(
-            t.v[0][0], t.v[1][0], t.v[0][1], t.v[1][1], t.v[0][2], t.v[1][2], 0, 0, t.v[0][0],
-            t.v[1][0], t.v[0][1], t.v[1][1], t.v[0][2], t.v[1][2], 0, 0,
-        );
-        let m2 = _mm256_setr_epi16(
-            t.v[2][0], 1, t.v[2][1], 1, t.v[2][2], 1, 0, 0, t.v[2][0], 1, t.v[2][1], 1, t.v[2][2],
-            1, 0, 0,
-        );
+        // Coefficients of the source channels, and the rest of their bits.
+        let tables = &self.profile;
+        let pairs = |v: [i16; 8]| _mm256_broadcastsi128_si256(_mm_loadu_si128(&v));
+        let [m0, m1, m2] = [0, 1, 2].map(|c| pairs(tables.coefficients(c)));
+        let [d0, d1, d2] = [0, 1, 2].map(|c| pairs(tables.residuals(c)));
 
-        let rnd_val = ((1i32 << (PRECISION - 1)) as i16).to_ne_bytes();
-        let rnd = _mm256_set1_epi32(i32::from_ne_bytes([0, 0, rnd_val[0], rnd_val[1]]));
+        let rnd = _mm256_set1_epi32(1i32 << (tables.precision - 1));
+        let shift = _mm_cvtsi32_si128(tables.precision);
 
         let zeros = _mm256_setzero_si256();
 
@@ -144,19 +159,12 @@ where
 
         for (src, dst) in src_iter.zip(dst.chunks_exact_mut(dst_channels * 2)) {
             let zr0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r0), r1);
-            let mut zg0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(g0), g1);
+            let zg0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(g0), g1);
             let zb0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(b0), b1);
-            zg0 = _mm256_slli_epi32::<16>(zg0);
 
-            let zrg0 = _mm256_or_si256(zr0, zg0);
-            let zbz0 = _mm256_or_si256(zb0, rnd);
+            let mut v0 = matrix_avx2([zr0, zg0, zb0], [m0, m1, m2], [d0, d1, d2], rnd);
 
-            let va0 = _mm256_madd_epi16(zrg0, m0);
-            let va1 = _mm256_madd_epi16(zbz0, m2);
-
-            let mut v0 = _mm256_add_epi32(va0, va1);
-
-            v0 = _mm256_srai_epi32::<PRECISION>(v0);
+            v0 = _mm256_sra_epi32(v0, shift);
             v0 = _mm256_max_epi32(v0, zeros);
             v0 = _mm256_min_epi32(v0, v_max_value);
 
@@ -198,19 +206,12 @@ where
 
         if let Some(dst) = dst.chunks_exact_mut(dst_channels * 2).last() {
             let zr0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r0), r1);
-            let mut zg0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(g0), g1);
+            let zg0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(g0), g1);
             let zb0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(b0), b1);
-            zg0 = _mm256_slli_epi32::<16>(zg0);
 
-            let zrg0 = _mm256_or_si256(zr0, zg0);
-            let zbz0 = _mm256_or_si256(zb0, rnd);
+            let mut v0 = matrix_avx2([zr0, zg0, zb0], [m0, m1, m2], [d0, d1, d2], rnd);
 
-            let va0 = _mm256_madd_epi16(zrg0, m0);
-            let va1 = _mm256_madd_epi16(zbz0, m2);
-
-            let mut v0 = _mm256_add_epi32(va0, va1);
-
-            v0 = _mm256_srai_epi32::<PRECISION>(v0);
+            v0 = _mm256_sra_epi32(v0, shift);
             v0 = _mm256_max_epi32(v0, zeros);
             v0 = _mm256_min_epi32(v0, v_max_value);
 
@@ -239,10 +240,8 @@ where
             .zip(dst.chunks_exact_mut(dst_channels))
         {
             let r = _xmm_broadcast_epi32(&lut_lin[src[src_cn.r_i()]._as_usize()]);
-            let mut g = _xmm_broadcast_epi32(&lut_lin[src[src_cn.g_i()]._as_usize()]);
+            let g = _xmm_broadcast_epi32(&lut_lin[src[src_cn.g_i()]._as_usize()]);
             let b = _xmm_broadcast_epi32(&lut_lin[src[src_cn.b_i()]._as_usize()]);
-
-            g = _mm_slli_epi32::<16>(g);
 
             let a = if src_channels == 4 {
                 src[src_cn.a_i()]
@@ -250,15 +249,16 @@ where
                 max_colors
             };
 
-            let zrg0 = _mm_or_si128(r, g);
-            let zbz0 = _mm_or_si128(b, _mm256_castsi256_si128(rnd));
+            // Both halves are the same pixel: the low one is taken.
+            let v = matrix_avx2(
+                [r, g, b].map(|v| _mm256_castsi128_si256(v)),
+                [m0, m1, m2],
+                [d0, d1, d2],
+                rnd,
+            );
+            let mut v = _mm256_castsi256_si128(v);
 
-            let v0 = _mm_madd_epi16(zrg0, _mm256_castsi256_si128(m0));
-            let v1 = _mm_madd_epi16(zbz0, _mm256_castsi256_si128(m2));
-
-            let mut v = _mm_add_epi32(v0, v1);
-
-            v = _mm_srai_epi32::<PRECISION>(v);
+            v = _mm_sra_epi32(v, shift);
             v = _mm_max_epi32(v, _mm_setzero_si128());
             v = _mm_min_epi32(v, _mm256_castsi256_si128(v_max_value));
 
@@ -291,24 +291,19 @@ where
             return Err(CmsError::LaneMultipleOfChannels);
         }
 
-        let t = self.profile.adaptation_matrix.transpose();
-
         let max_colors = ((1 << self.bit_depth) - 1).as_();
 
         let lut_lin = &self.profile.linear;
         assert_lut_min_len!(T, lut_lin.len());
 
-        let m0 = _mm256_setr_epi16(
-            t.v[0][0], t.v[1][0], t.v[0][1], t.v[1][1], t.v[0][2], t.v[1][2], 0, 0, t.v[0][0],
-            t.v[1][0], t.v[0][1], t.v[1][1], t.v[0][2], t.v[1][2], 0, 0,
-        );
-        let m2 = _mm256_setr_epi16(
-            t.v[2][0], 1, t.v[2][1], 1, t.v[2][2], 1, 0, 0, t.v[2][0], 1, t.v[2][1], 1, t.v[2][2],
-            1, 0, 0,
-        );
+        // Coefficients of the source channels, and the rest of their bits.
+        let tables = &self.profile;
+        let pairs = |v: [i16; 8]| _mm256_broadcastsi128_si256(_mm_loadu_si128(&v));
+        let [m0, m1, m2] = [0, 1, 2].map(|c| pairs(tables.coefficients(c)));
+        let [d0, d1, d2] = [0, 1, 2].map(|c| pairs(tables.residuals(c)));
 
-        let rnd_val = ((1i32 << (PRECISION - 1)) as i16).to_ne_bytes();
-        let rnd = _mm256_set1_epi32(i32::from_ne_bytes([0, 0, rnd_val[0], rnd_val[1]]));
+        let rnd = _mm256_set1_epi32(1i32 << (tables.precision - 1));
+        let shift = _mm_cvtsi32_si128(tables.precision);
 
         let zeros = _mm256_setzero_si256();
 
@@ -338,19 +333,12 @@ where
             };
 
             let zr0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r0), r1);
-            let mut zg0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(g0), g1);
+            let zg0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(g0), g1);
             let zb0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(b0), b1);
-            zg0 = _mm256_slli_epi32::<16>(zg0);
 
-            let zrg0 = _mm256_or_si256(zr0, zg0);
-            let zbz0 = _mm256_or_si256(zb0, rnd);
+            let mut v0 = matrix_avx2([zr0, zg0, zb0], [m0, m1, m2], [d0, d1, d2], rnd);
 
-            let va0 = _mm256_madd_epi16(zrg0, m0);
-            let va1 = _mm256_madd_epi16(zbz0, m2);
-
-            let mut v0 = _mm256_add_epi32(va0, va1);
-
-            v0 = _mm256_srai_epi32::<PRECISION>(v0);
+            v0 = _mm256_sra_epi32(v0, shift);
             v0 = _mm256_max_epi32(v0, zeros);
             v0 = _mm256_min_epi32(v0, v_max_value);
 
@@ -375,10 +363,8 @@ where
 
         for dst in dst.chunks_exact_mut(src_channels) {
             let r = _xmm_broadcast_epi32(&lut_lin[dst[src_cn.r_i()]._as_usize()]);
-            let mut g = _xmm_broadcast_epi32(&lut_lin[dst[src_cn.g_i()]._as_usize()]);
+            let g = _xmm_broadcast_epi32(&lut_lin[dst[src_cn.g_i()]._as_usize()]);
             let b = _xmm_broadcast_epi32(&lut_lin[dst[src_cn.b_i()]._as_usize()]);
-
-            g = _mm_slli_epi32::<16>(g);
 
             let a = if src_channels == 4 {
                 dst[src_cn.a_i()]
@@ -386,15 +372,16 @@ where
                 max_colors
             };
 
-            let zrg0 = _mm_or_si128(r, g);
-            let zbz0 = _mm_or_si128(b, _mm256_castsi256_si128(rnd));
+            // Both halves are the same pixel: the low one is taken.
+            let v = matrix_avx2(
+                [r, g, b].map(|v| _mm256_castsi128_si256(v)),
+                [m0, m1, m2],
+                [d0, d1, d2],
+                rnd,
+            );
+            let mut v = _mm256_castsi256_si128(v);
 
-            let v0 = _mm_madd_epi16(zrg0, _mm256_castsi256_si128(m0));
-            let v1 = _mm_madd_epi16(zbz0, _mm256_castsi256_si128(m2));
-
-            let mut v = _mm_add_epi32(v0, v1);
-
-            v = _mm_srai_epi32::<PRECISION>(v);
+            v = _mm_sra_epi32(v, shift);
             v = _mm_max_epi32(v, _mm_setzero_si128());
             v = _mm_min_epi32(v, _mm256_castsi256_si128(v_max_value));
 

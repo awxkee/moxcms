@@ -685,23 +685,43 @@ fn make_linear_table_impl(
 }
 
 #[inline(never)]
-fn make_gamma_table_impl(
-    output: &mut [f32],
+fn make_gamma_table_impl<T: PointeeSizeExpressible + Copy + 'static>(
+    output: &mut [T],
+    samples: usize,
     max_value: f64,
-    round: bool,
     gamma: impl Fn(f64) -> f64,
-) {
-    let max_range = 1f64 / (output.len() - 1) as f64;
-    if round {
-        for (v, o) in output.iter_mut().enumerate() {
-            *o = ((gamma(v as f64 * max_range) * max_value) as f32).round();
-        }
-    } else {
-        for (v, o) in output.iter_mut().enumerate() {
-            *o = gamma(v as f64 * max_range) as f32;
-        }
+) where
+    f32: AsPrimitive<T>,
+{
+    let scale = 1f64 / (samples - 1) as f64;
+    for (i, out) in output.iter_mut().take(samples).enumerate() {
+        // Preserve the f32 rounding step without a second table of samples.
+        let v = gamma(i as f64 * scale);
+        let sample = if T::FINITE {
+            ((v * max_value) as f32).round()
+        } else {
+            v as f32
+        };
+        *out = sample.as_();
     }
 }
+
+// Number of consecutive samples for each output code in the 4096-entry
+// sRGB table. Count the results of make_gamma_table_impl for u8 with
+// max_value 255. The full table is checked against the curve
+// in integer_gamma_table_rounds_to_nearest.
+static SRGB_12_TO_8_RUNS: [u8; 256] = [
+    1, 1, 2, 1, 1, 1, 2, 1, 1, 1, 2, 1, 1, 2, 1, 2, 2, 1, 2, 2, 2, 2, 2, 3, 2, 3, 2, 3, 2, 3, 3, 3,
+    3, 3, 4, 3, 3, 4, 4, 3, 4, 4, 4, 5, 4, 4, 5, 4, 5, 5, 5, 5, 5, 5, 5, 6, 5, 6, 6, 6, 6, 6, 6, 6,
+    7, 6, 7, 7, 7, 7, 7, 7, 8, 7, 8, 8, 7, 8, 9, 8, 8, 9, 8, 9, 9, 9, 9, 9, 10, 9, 10, 10, 10, 10,
+    10, 10, 11, 10, 11, 11, 11, 11, 11, 12, 11, 12, 12, 12, 12, 12, 12, 13, 12, 13, 13, 13, 13, 14,
+    13, 14, 14, 13, 15, 14, 14, 15, 14, 15, 15, 15, 15, 16, 15, 16, 16, 16, 16, 16, 17, 16, 17, 17,
+    17, 17, 17, 18, 17, 18, 18, 18, 19, 18, 19, 18, 19, 19, 20, 19, 19, 20, 20, 20, 20, 21, 20, 21,
+    20, 21, 22, 21, 21, 22, 22, 22, 22, 22, 23, 22, 23, 23, 23, 23, 24, 23, 24, 24, 24, 25, 24, 25,
+    25, 25, 25, 25, 25, 26, 26, 26, 26, 26, 27, 27, 27, 27, 27, 27, 28, 28, 27, 29, 28, 28, 29, 29,
+    29, 29, 29, 30, 29, 30, 30, 31, 30, 31, 30, 31, 31, 32, 31, 32, 32, 32, 32, 33, 32, 33, 33, 33,
+    33, 34, 34, 34, 34, 34, 34, 35, 35, 35, 35, 35, 36, 36, 36, 36, 36, 19,
+];
 
 impl TransferCharacteristics {
     pub fn linearize(self, v: f64) -> f64 {
@@ -1023,13 +1043,18 @@ impl TransferCharacteristics {
     where
         f32: AsPrimitive<T>,
     {
-        let mut scratch = vec![0f32; N];
-        let max_value = ((1 << bit_depth) - 1) as f64;
-        make_gamma_table_impl(&mut scratch, max_value, T::FINITE, |x| self.gamma(x));
-
         let mut table = boxed_array::<T, BUCKET>(T::default());
-        for (src, dst) in scratch.iter().zip(table.iter_mut()) {
-            *dst = src.as_();
+        if matches!(self, Self::Srgb) && T::FINITE && bit_depth == 8 && N == 4096 && BUCKET >= N {
+            let mut start = 0;
+            for (code, &count) in SRGB_12_TO_8_RUNS.iter().enumerate() {
+                let end = start + count as usize;
+                table[start..end].fill((code as f32).as_());
+                start = end;
+            }
+            debug_assert_eq!(start, N);
+        } else {
+            let max_value = ((1 << bit_depth) - 1) as f64;
+            make_gamma_table_impl(table.as_mut_slice(), N, max_value, |x| self.gamma(x));
         }
         table
     }
@@ -1051,6 +1076,7 @@ mod tests {
                 let expected = ((tc.gamma(v as f64 / (N - 1) as f64) * 255.0) as f32).round();
                 assert_eq!(entry, expected as u8, "{tc:?} entry {v}");
             }
+            assert!(table[N..].iter().all(|&entry| entry == 0));
         }
     }
 

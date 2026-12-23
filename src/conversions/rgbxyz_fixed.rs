@@ -63,6 +63,77 @@ pub(crate) struct TransformMatrixShaperFpOptVec<R, W, T> {
     pub(crate) adaptation_matrix: Matrix3<W>,
 }
 
+/// Bits of fraction that a split linear value and a split coefficient have
+/// in their second halves, see [TransformMatrixShaperSplit].
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) const SPLIT_FRACTION: u32 = 7;
+
+/// Fixed point conversion for the kernels that multiply with `madd`, which takes
+/// pairs of 16-bit values and sums the 2 products of a pair: more bits than
+/// 16 by 16 go to the second product.
+///
+/// Optimized routine for *all same curves* matrix shaper.
+///
+/// A linear value is the position in the gamma table in the low half of an entry,
+/// and [SPLIT_FRACTION] bits of its fraction in the high half. A coefficient has
+/// `precision` bits of fraction in `matrix`, and [SPLIT_FRACTION] bits more
+/// in `residual`. The products are summed with the fraction and rounded once.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[allow(dead_code)]
+pub(crate) struct TransformMatrixShaperSplit<T> {
+    pub(crate) linear: Vec<i32>,
+    pub(crate) gamma: Box<[T; 65536]>,
+    pub(crate) matrix: Matrix3<i16>,
+    pub(crate) residual: Matrix3<i16>,
+    pub(crate) precision: i32,
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[allow(dead_code)]
+impl<T> TransformMatrixShaperSplit<T> {
+    /// What `madd` multiplies the entry of the source channel `c` by, for the 3
+    /// output channels: the coefficient by the position, and its top bits
+    /// by the fraction.
+    pub(crate) fn coefficients(&self, c: usize) -> [i16; 8] {
+        let pair = |j: usize| {
+            let row = self.matrix.v[j].map(|v| v as i32);
+            let half = 1 << (SPLIT_FRACTION - 1);
+            // The largest one of a row makes the top bits sum up as the top bits
+            // of the sum of the row: neutral colors stay neutral.
+            let mut top = row.map(|v| (v + half) >> SPLIT_FRACTION);
+            let largest = (0..3).max_by_key(|&i| row[i].abs()).unwrap_or(0);
+            let sum = (row.iter().sum::<i32>() + half) >> SPLIT_FRACTION;
+            top[largest] += sum - top.iter().sum::<i32>();
+            [row[c] as i16, top[c] as i16]
+        };
+        let (r, g, b) = (pair(0), pair(1), pair(2));
+        [r[0], r[1], g[0], g[1], b[0], b[1], 0, 0]
+    }
+
+    /// What `madd` multiplies the top bits of the position of the source channel
+    /// `c` by, an entry shifted right by [SPLIT_FRACTION]: the rest of
+    /// the coefficient.
+    pub(crate) fn residuals(&self, c: usize) -> [i16; 8] {
+        let v = self.residual.v;
+        [v[0][c], 0, v[1][c], 0, v[2][c], 0, 0, 0]
+    }
+}
+
+/// Fixed point conversion with the matrix in the tables: an entry of the source
+/// channel `c` is its linear value multiplied by the column `c` of the matrix,
+/// one product per output channel, as positions in the gamma table with
+/// `precision` bits of fraction. A kernel sums 3 entries and shifts.
+/// The entries of the first channel include the rounding.
+///
+/// Optimized routine for *all same curves* matrix shaper.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[allow(dead_code)]
+pub(crate) struct TransformMatrixShaperPremultiplied<T> {
+    pub(crate) linear: [Vec<[i32; 4]>; 3],
+    pub(crate) gamma: Box<[T; 65536]>,
+    pub(crate) precision: i32,
+}
+
 #[allow(unused)]
 struct TransformMatrixShaperQ2_13Optimized<
     T: Copy,
@@ -230,7 +301,7 @@ macro_rules! create_rgb_xyz_dependant_q2_13_executor {
 
 #[allow(unused_macros)]
 macro_rules! create_rgb_xyz_dependant_q2_13_executor_fp {
-    ($dep_name: ident, $dependant: ident, $resolution: ident, $shaper: ident) => {
+    ($dep_name: ident, $dependant: ident, $shaper: ident, $($tables: tt)+) => {
         pub(crate) fn $dep_name<
             T: Clone + Send + Sync + AsPrimitive<usize> + Default + PointeeSizeExpressible,
             const LINEAR_CAP: usize,
@@ -245,7 +316,7 @@ macro_rules! create_rgb_xyz_dependant_q2_13_executor_fp {
         where
             u32: AsPrimitive<T>,
         {
-            let q2_13_profile = profile.to_q2_13_i::<$resolution, PRECISION>(gamma_lut, bit_depth);
+            let q2_13_profile = profile.$($tables)+(gamma_lut, bit_depth);
             if (src_layout == Layout::Rgba) && (dst_layout == Layout::Rgba) {
                 return Ok(Arc::new($dependant::<
                     T,
@@ -374,7 +445,7 @@ macro_rules! create_rgb_xyz_dependant_q1_30_executor {
         where
             u32: AsPrimitive<T>,
         {
-            let q1_30_profile = profile.to_q1_30_n::<$resolution, PRECISION>(gamma_lut, bit_depth);
+            let q1_30_profile = profile.into_q1_30_n::<$resolution, PRECISION>(gamma_lut);
             if (src_layout == Layout::Rgba) && (dst_layout == Layout::Rgba) {
                 return Ok(Arc::new($dependant::<
                     T,
@@ -382,7 +453,6 @@ macro_rules! create_rgb_xyz_dependant_q1_30_executor {
                     { Layout::Rgba as u8 },
                 > {
                     profile: q1_30_profile,
-                    gamma_lut,
                     bit_depth,
                 }));
             } else if (src_layout == Layout::Rgb) && (dst_layout == Layout::Rgba) {
@@ -392,7 +462,6 @@ macro_rules! create_rgb_xyz_dependant_q1_30_executor {
                     { Layout::Rgba as u8 },
                 > {
                     profile: q1_30_profile,
-                    gamma_lut,
                     bit_depth,
                 }));
             } else if (src_layout == Layout::Rgba) && (dst_layout == Layout::Rgb) {
@@ -402,7 +471,6 @@ macro_rules! create_rgb_xyz_dependant_q1_30_executor {
                     { Layout::Rgb as u8 },
                 > {
                     profile: q1_30_profile,
-                    gamma_lut,
                     bit_depth,
                 }));
             } else if (src_layout == Layout::Rgb) && (dst_layout == Layout::Rgb) {
@@ -412,7 +480,6 @@ macro_rules! create_rgb_xyz_dependant_q1_30_executor {
                     { Layout::Rgb as u8 },
                 > {
                     profile: q1_30_profile,
-                    gamma_lut,
                     bit_depth,
                 }));
             }
@@ -428,8 +495,8 @@ use crate::conversions::neon::{TransformShaperQ1_30NeonOpt, TransformShaperQ2_13
 create_rgb_xyz_dependant_q2_13_executor_fp!(
     make_rgb_xyz_q2_13_opt,
     TransformShaperQ2_13NeonOpt,
-    i16,
-    TransformMatrixShaperOptimized
+    TransformMatrixShaperOptimized,
+    to_q2_13_i::<i16, PRECISION>
 );
 
 #[cfg(all(
@@ -460,6 +527,40 @@ create_rgb_xyz_dependant_q1_30_executor!(
     TransformMatrixShaperOptimized
 );
 
+/// The Q1.30 kernel that replaces the source with the result.
+#[cfg(all(
+    target_arch = "aarch64",
+    feature = "in_place",
+    feature = "neon_shaper_fixed_point_paths"
+))]
+pub(crate) fn make_rgb_xyz_in_place_q1_30_opt<
+    T: Copy + Send + Sync + Default + PointeeSizeExpressible + 'static,
+    const LINEAR_CAP: usize,
+>(
+    layout: Layout,
+    profile: TransformMatrixShaperOptimized<T, LINEAR_CAP>,
+    gamma_lut: usize,
+    bit_depth: usize,
+) -> Result<Arc<dyn crate::InPlaceTransformExecutor<T> + Send + Sync>, CmsError>
+where
+    u32: AsPrimitive<T>,
+{
+    let profile = profile.into_q1_30_n::<i32, 30>(gamma_lut);
+    const RGB: u8 = Layout::Rgb as u8;
+    const RGBA: u8 = Layout::Rgba as u8;
+    match layout {
+        Layout::Rgb => Ok(Arc::new(TransformShaperQ1_30NeonOpt::<T, RGB, RGB> {
+            profile,
+            bit_depth,
+        })),
+        Layout::Rgba => Ok(Arc::new(TransformShaperQ1_30NeonOpt::<T, RGBA, RGBA> {
+            profile,
+            bit_depth,
+        })),
+        _ => Err(CmsError::UnsupportedProfileConnection),
+    }
+}
+
 #[cfg(not(all(target_arch = "aarch64", feature = "neon_shaper_fixed_point_paths")))]
 create_rgb_xyz_dependant_q2_13_executor!(
     make_rgb_xyz_q2_13_opt,
@@ -481,8 +582,8 @@ use crate::conversions::sse::TransformShaperQ2_13OptSse;
 create_rgb_xyz_dependant_q2_13_executor_fp!(
     make_rgb_xyz_q2_13_transform_sse_41_opt,
     TransformShaperQ2_13OptSse,
-    i32,
-    TransformMatrixShaperOptimized
+    TransformMatrixShaperOptimized,
+    into_premultiplied::<PRECISION>
 );
 
 #[cfg(all(target_arch = "x86_64", feature = "avx_shaper_fixed_point_paths"))]
@@ -494,8 +595,8 @@ use crate::transform::PointeeSizeExpressible;
 create_rgb_xyz_dependant_q2_13_executor_fp!(
     make_rgb_xyz_q2_13_transform_avx2_opt,
     TransformShaperRgbQ2_13OptAvx,
-    i32,
-    TransformMatrixShaperOptimized
+    TransformMatrixShaperOptimized,
+    into_q2_13_split::<PRECISION>
 );
 
 #[cfg(all(target_arch = "x86_64", feature = "avx512_shaper_fixed_point_paths"))]

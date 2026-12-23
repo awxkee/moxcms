@@ -50,7 +50,8 @@ impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8>
             dst,
             |r, g, b| {
                 let v = vaddq_f32(vaddq_f32(vld1q_f32(r), vld1q_f32(g)), vld1q_f32(b));
-                let v = vmulq_f32(vmaxq_f32(v, vdupq_n_f32(0.)), v_scale);
+                // Unsigned conversion saturates negative values to zero.
+                let v = vmulq_f32(v, v_scale);
                 let v = vcvtnq_u32_f32(vminq_f32(v, v_scale));
                 vget_lane_u64::<0>(vreinterpret_u64_u16(vmovn_u32(v)))
             },
@@ -67,7 +68,8 @@ impl<const SRC_LAYOUT: u8, const DST_LAYOUT: u8>
             in_out,
             |r, g, b| {
                 let v = vaddq_f32(vaddq_f32(vld1q_f32(r), vld1q_f32(g)), vld1q_f32(b));
-                let v = vmulq_f32(vmaxq_f32(v, vdupq_n_f32(0.)), v_scale);
+                // Unsigned conversion saturates negative values to zero.
+                let v = vmulq_f32(v, v_scale);
                 let v = vcvtnq_u32_f32(vminq_f32(v, v_scale));
                 vget_lane_u64::<0>(vreinterpret_u64_u16(vmovn_u32(v)))
             },
