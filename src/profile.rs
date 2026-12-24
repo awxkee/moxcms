@@ -1013,12 +1013,19 @@ impl ColorProfile {
         };
         let color_space = profile.color_space;
         let mut localized_text_budget = options.max_profile_size;
+        let mut read_tags = 0u64;
         for tag in tags_slice.as_chunks::<TAG_SIZE>().0.iter() {
             let tag_value = u32::from_be_bytes([tag[0], tag[1], tag[2], tag[3]]);
             let tag_entry = u32::from_be_bytes([tag[4], tag[5], tag[6], tag[7]]);
             let tag_size = u32::from_be_bytes([tag[8], tag[9], tag[10], tag[11]]) as usize;
             // Just ignore unknown tags
             if let Ok(tag) = Tag::try_from(tag_value) {
+                // The ICC specification forbids a repeated tag signature.
+                let tag_bit = 1u64 << tag as u32;
+                if read_tags & tag_bit != 0 {
+                    return Err(CmsError::InvalidProfile);
+                }
+                read_tags |= tag_bit;
                 match tag {
                     Tag::RedXyz => {
                         if color_space == DataColorSpace::Rgb {

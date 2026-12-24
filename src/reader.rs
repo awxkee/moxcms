@@ -1141,6 +1141,15 @@ mod tests {
         assert!(records.iter().all(|record| record.value == "Shared text"));
     }
 
+    #[test]
+    fn rejects_repeated_tag_and_accepts_shared_data() {
+        let repeated = make_mluc_profile("A", 1, 12, &[*b"desc", *b"desc"]);
+        let result = ColorProfile::new_from_slice(&repeated);
+        assert!(matches!(result, Err(CmsError::InvalidProfile)));
+        let shared = make_mluc_profile("A", 1, 12, &[*b"desc", *b"cprt"]);
+        assert!(ColorProfile::new_from_slice(&shared).is_ok());
+    }
+
     /// Build a minimal mAB tag with a CLUT section.
     fn make_mab_tag_with_clut(in_chan: u8, out_chan: u8, grid_values: &[u8]) -> Vec<u8> {
         let clut_offset: u32 = 48;
