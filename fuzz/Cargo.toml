@@ -20,6 +20,7 @@ avx = ["moxcms/avx_luts", "moxcms/avx_shaper_fixed_point_paths", "moxcms/avx_sha
 sse = ["moxcms/sse_luts", "moxcms/sse_shaper_fixed_point_paths", "moxcms/sse_shaper_optimized_paths", "moxcms/sse_shaper_paths", "moxcms/in_place"]
 neon = ["moxcms/neon_luts", "moxcms/neon_shaper_fixed_point_paths", "moxcms/neon_shaper_optimized_paths", "moxcms/neon_shaper_paths", "moxcms/in_place"]
 sve = ["moxcms/sve", "moxcms/in_place"]
+capi = ["moxcms/any_to_any", "moxcms/extended_range"]
 
 [[bin]]
 name = "unsafe"
@@ -52,6 +53,7 @@ bench = false
 [[bin]]
 name = "capi"
 path = "capi/capi.rs"
+required-features = ["capi"]
 test = false
 doc = false
 bench = false

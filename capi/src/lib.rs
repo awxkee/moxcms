@@ -261,6 +261,15 @@ pub extern "C" fn moxcms_transform_options_set_fixed_point(
     options.unwrap().prefer_fixed_point = prefer;
 }
 
+/// Lets floats go past 0 to 1 in transforms between matrix profiles.
+#[unsafe(no_mangle)]
+pub extern "C" fn moxcms_transform_options_set_extended_range(
+    options: Option<&mut TransformOptions>,
+    allow: bool,
+) {
+    options.unwrap().allow_extended_range_rgb_xyz = allow;
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn moxcms_transform_options_set_interpolation(
     options: Option<&mut TransformOptions>,
