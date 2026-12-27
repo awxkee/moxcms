@@ -35,21 +35,39 @@ use num_traits::AsPrimitive;
 use std::sync::Arc;
 
 #[derive(Clone)]
-struct TransformGray2RgbFusedExecutor<T, const SRC_LAYOUT: u8, const DEST_LAYOUT: u8> {
-    fused_gamma: Box<[T; 65536]>,
+struct TransformGray2RgbFusedExecutor<
+    T,
+    const BUCKET: usize,
+    const SRC_LAYOUT: u8,
+    const DEST_LAYOUT: u8,
+> {
+    fused_gamma: Box<[T; BUCKET]>,
     bit_depth: usize,
+}
+
+fn fuse_gray_tables<T: Copy + Default, const BUCKET: usize, const GAMMA_CAP: usize>(
+    gray_linear: &[f32; BUCKET],
+    gray_gamma: &[T; GAMMA_CAP],
+) -> Box<[T; BUCKET]> {
+    let mut fused_gamma = boxed_array::<T, BUCKET>(T::default());
+    let max_lut_size = (GAMMA_CAP - 1) as f32;
+    for (&src, dst) in gray_linear.iter().zip(fused_gamma.iter_mut()) {
+        let possible_value = ((src * max_lut_size).round() as u32).min(max_lut_size as u32) as u16;
+        *dst = gray_gamma[possible_value as usize];
+    }
+    fused_gamma
 }
 
 pub(crate) fn make_gray_to_x<
     T: Copy + Default + PointeeSizeExpressible + 'static + Send + Sync,
     const BUCKET: usize,
+    const GAMMA_CAP: usize,
 >(
     src_layout: Layout,
     dst_layout: Layout,
     gray_linear: &[f32; BUCKET],
-    gray_gamma: &[T; 65536],
+    gray_gamma: &[T; GAMMA_CAP],
     bit_depth: usize,
-    gamma_lut: usize,
 ) -> Result<Arc<dyn TransformExecutor<T> + Sync + Send>, CmsError>
 where
     u32: AsPrimitive<T>,
@@ -58,17 +76,13 @@ where
         return Err(CmsError::UnsupportedProfileConnection);
     }
 
-    let mut fused_gamma = boxed_array::<T, 65536>(T::default());
-    let max_lut_size = (gamma_lut - 1) as f32;
-    for (&src, dst) in gray_linear.iter().zip(fused_gamma.iter_mut()) {
-        let possible_value = ((src * max_lut_size).round() as u32).min(max_lut_size as u32) as u16;
-        *dst = gray_gamma[possible_value as usize];
-    }
+    let fused_gamma = fuse_gray_tables(gray_linear, gray_gamma);
 
     match src_layout {
         Layout::Gray => match dst_layout {
             Layout::Rgb => Ok(Arc::new(TransformGray2RgbFusedExecutor::<
                 T,
+                BUCKET,
                 { Layout::Gray as u8 },
                 { Layout::Rgb as u8 },
             > {
@@ -77,6 +91,7 @@ where
             })),
             Layout::Rgba => Ok(Arc::new(TransformGray2RgbFusedExecutor::<
                 T,
+                BUCKET,
                 { Layout::Gray as u8 },
                 { Layout::Rgba as u8 },
             > {
@@ -85,6 +100,7 @@ where
             })),
             Layout::Gray => Ok(Arc::new(TransformGray2RgbFusedExecutor::<
                 T,
+                BUCKET,
                 { Layout::Gray as u8 },
                 { Layout::Gray as u8 },
             > {
@@ -93,6 +109,7 @@ where
             })),
             Layout::GrayAlpha => Ok(Arc::new(TransformGray2RgbFusedExecutor::<
                 T,
+                BUCKET,
                 { Layout::Gray as u8 },
                 { Layout::GrayAlpha as u8 },
             > {
@@ -104,6 +121,7 @@ where
         Layout::GrayAlpha => match dst_layout {
             Layout::Rgb => Ok(Arc::new(TransformGray2RgbFusedExecutor::<
                 T,
+                BUCKET,
                 { Layout::GrayAlpha as u8 },
                 { Layout::Rgb as u8 },
             > {
@@ -112,6 +130,7 @@ where
             })),
             Layout::Rgba => Ok(Arc::new(TransformGray2RgbFusedExecutor::<
                 T,
+                BUCKET,
                 { Layout::GrayAlpha as u8 },
                 { Layout::Rgba as u8 },
             > {
@@ -120,6 +139,7 @@ where
             })),
             Layout::Gray => Ok(Arc::new(TransformGray2RgbFusedExecutor::<
                 T,
+                BUCKET,
                 { Layout::GrayAlpha as u8 },
                 { Layout::Gray as u8 },
             > {
@@ -128,6 +148,7 @@ where
             })),
             Layout::GrayAlpha => Ok(Arc::new(TransformGray2RgbFusedExecutor::<
                 T,
+                BUCKET,
                 { Layout::GrayAlpha as u8 },
                 { Layout::GrayAlpha as u8 },
             > {
@@ -144,12 +165,12 @@ where
 pub(crate) fn make_gray_to_gray_in_place<
     T: Copy + Default + PointeeSizeExpressible + 'static + Send + Sync,
     const BUCKET: usize,
+    const GAMMA_CAP: usize,
 >(
     layout: Layout,
     gray_linear: &[f32; BUCKET],
-    gray_gamma: &[T; 65536],
+    gray_gamma: &[T; GAMMA_CAP],
     bit_depth: usize,
-    gamma_lut: usize,
 ) -> Result<Arc<dyn InPlaceTransformExecutor<T> + Sync + Send>, CmsError>
 where
     u32: AsPrimitive<T>,
@@ -158,16 +179,12 @@ where
         return Err(CmsError::UnsupportedProfileConnection);
     }
 
-    let mut fused_gamma = boxed_array::<T, 65536>(T::default());
-    let max_lut_size = (gamma_lut - 1) as f32;
-    for (&src, dst) in gray_linear.iter().zip(fused_gamma.iter_mut()) {
-        let possible_value = ((src * max_lut_size).round() as u32).min(max_lut_size as u32) as u16;
-        *dst = gray_gamma[possible_value as usize];
-    }
+    let fused_gamma = fuse_gray_tables(gray_linear, gray_gamma);
 
     match layout {
         Layout::Gray => Ok(Arc::new(TransformGray2RgbFusedExecutor::<
             T,
+            BUCKET,
             { Layout::Gray as u8 },
             { Layout::Gray as u8 },
         > {
@@ -176,6 +193,7 @@ where
         })),
         Layout::GrayAlpha => Ok(Arc::new(TransformGray2RgbFusedExecutor::<
             T,
+            BUCKET,
             { Layout::GrayAlpha as u8 },
             { Layout::GrayAlpha as u8 },
         > {
@@ -188,9 +206,10 @@ where
 
 impl<
     T: Copy + Default + PointeeSizeExpressible + 'static,
+    const BUCKET: usize,
     const SRC_LAYOUT: u8,
     const DST_LAYOUT: u8,
-> TransformExecutor<T> for TransformGray2RgbFusedExecutor<T, SRC_LAYOUT, DST_LAYOUT>
+> TransformExecutor<T> for TransformGray2RgbFusedExecutor<T, BUCKET, SRC_LAYOUT, DST_LAYOUT>
 where
     u32: AsPrimitive<T>,
 {
@@ -241,9 +260,10 @@ where
 #[cfg(feature = "in_place")]
 impl<
     T: Copy + Default + PointeeSizeExpressible + 'static,
+    const BUCKET: usize,
     const SRC_LAYOUT: u8,
     const DST_LAYOUT: u8,
-> InPlaceTransformExecutor<T> for TransformGray2RgbFusedExecutor<T, SRC_LAYOUT, DST_LAYOUT>
+> InPlaceTransformExecutor<T> for TransformGray2RgbFusedExecutor<T, BUCKET, SRC_LAYOUT, DST_LAYOUT>
 where
     u32: AsPrimitive<T>,
 {
@@ -480,6 +500,51 @@ where
 mod tests {
     use super::*;
     use crate::{ColorProfile, TransformOptions};
+
+    #[test]
+    fn gray_alpha_to_srgb_uses_the_full_byte_range() {
+        let gray = ColorProfile::new_gray_with_gamma(1.0);
+        let transform = gray
+            .create_transform_8bit(
+                Layout::GrayAlpha,
+                &ColorProfile::new_srgb(),
+                Layout::Rgba,
+                TransformOptions::default(),
+            )
+            .unwrap();
+        let src: Vec<_> = (0..=255u8).flat_map(|v| [v, 255 - v]).collect();
+        let mut dst = [0u8; 256 * 4];
+        transform.transform(&src, &mut dst).unwrap();
+
+        for (i, rgba) in dst.chunks_exact(4).enumerate() {
+            assert_eq!(rgba[0], rgba[1]);
+            assert_eq!(rgba[1], rgba[2]);
+            assert_eq!(rgba[3], 255 - i as u8);
+        }
+        assert_eq!(dst[0], 0);
+        assert_eq!(dst[128 * 4], 188);
+        assert_eq!(dst[255 * 4], 255);
+    }
+
+    #[test]
+    #[cfg(feature = "in_place")]
+    fn gray_alpha_in_place_matches_out_of_place() {
+        let gray = ColorProfile::new_gray_with_gamma(1.0);
+        let dst = ColorProfile::new_gray_with_gamma(2.2);
+        let layout = Layout::GrayAlpha;
+        let options = TransformOptions::default();
+        let mut pixels: Vec<_> = (0..=255u8).flat_map(|v| [v, 255 - v]).collect();
+        let mut expected = [0u8; 256 * 2];
+        gray.create_transform_8bit(layout, &dst, layout, options)
+            .unwrap()
+            .transform(&pixels, &mut expected)
+            .unwrap();
+        gray.create_in_place_transform_8bit(layout, &dst, options)
+            .unwrap()
+            .transform(&mut pixels)
+            .unwrap();
+        assert_eq!(pixels, expected);
+    }
 
     #[test]
     fn gray_rgb_roundtrip() {

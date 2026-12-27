@@ -690,18 +690,17 @@ impl ColorProfile {
             // Gray -> Gray case
             let gray_linear = self.build_gray_linearize_table::<T, LINEAR_CAP, BIT_DEPTH>()?;
 
-            let gray_gamma = dst_pr.build_gamma_table::<T, 65536, GAMMA_CAP, BIT_DEPTH>(
+            let gray_gamma = dst_pr.build_gamma_table::<T, GAMMA_CAP, GAMMA_CAP, BIT_DEPTH>(
                 &dst_pr.gray_trc,
                 options.allow_use_cicp_transfer,
             )?;
 
             use crate::conversions::make_gray_to_gray_in_place;
-            return make_gray_to_gray_in_place::<T, LINEAR_CAP>(
+            return make_gray_to_gray_in_place::<T, LINEAR_CAP, GAMMA_CAP>(
                 layout,
                 &gray_linear,
                 &gray_gamma,
                 BIT_DEPTH,
-                GAMMA_CAP,
             );
         }
 
@@ -943,18 +942,17 @@ impl ColorProfile {
                 }
 
                 // Gray -> Gray case
-                let gray_gamma = dst_pr.build_gamma_table::<T, 65536, GAMMA_CAP, BIT_DEPTH>(
+                let gray_gamma = dst_pr.build_gamma_table::<T, GAMMA_CAP, GAMMA_CAP, BIT_DEPTH>(
                     &dst_pr.gray_trc,
                     options.allow_use_cicp_transfer,
                 )?;
 
-                make_gray_to_x::<T, LINEAR_CAP>(
+                make_gray_to_x::<T, LINEAR_CAP, GAMMA_CAP>(
                     src_layout,
                     dst_layout,
                     &gray_linear,
                     &gray_gamma,
                     BIT_DEPTH,
-                    GAMMA_CAP,
                 )
             } else {
                 #[allow(clippy::collapsible_if)]
@@ -979,18 +977,18 @@ impl ColorProfile {
                     }
 
                     // Gray -> RGB where all TRC is the same
-                    let rgb_gamma = dst_pr.build_gamma_table::<T, 65536, GAMMA_CAP, BIT_DEPTH>(
-                        &dst_pr.red_trc,
-                        options.allow_use_cicp_transfer,
-                    )?;
+                    let rgb_gamma = dst_pr
+                        .build_gamma_table::<T, GAMMA_CAP, GAMMA_CAP, BIT_DEPTH>(
+                            &dst_pr.red_trc,
+                            options.allow_use_cicp_transfer,
+                        )?;
 
-                    make_gray_to_x::<T, LINEAR_CAP>(
+                    make_gray_to_x::<T, LINEAR_CAP, GAMMA_CAP>(
                         src_layout,
                         dst_layout,
                         &gray_linear,
                         &rgb_gamma,
                         BIT_DEPTH,
-                        GAMMA_CAP,
                     )
                 } else {
                     // Gray -> RGB where all TRC is NOT the same
